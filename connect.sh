@@ -12,7 +12,10 @@ if [[ -z "$tv" && -s device/identity ]]; then
     tv=$(adb mdns services | awk -v id="adb-$identity" '$1==id && $2=="_adb._tcp" {print $3; exit}')
 fi
 if [[ -z "$tv" && -s device/serial ]]; then tv=$(cat device/serial); fi
-tv=${tv:-IP:PUERTO}
+if [[ -z "$tv" ]]; then
+  echo "No hay una TV guardada. Ejecuta ./connect.sh IP:PUERTO para indicar la dirección." >&2
+  exit 2
+fi
 adb connect "$tv"
 adb -s "$tv" shell 'for k in ro.product.brand ro.product.model ro.hardware ro.soc.model ro.build.version.release ro.build.version.sdk ro.product.cpu.abilist; do echo "$k=$(getprop "$k")"; done; wm size; wm density' > device/properties.tmp
 cat device/properties.tmp
