@@ -9,6 +9,13 @@ public interface G {
     default void beginHomeViewport(float offset) {}
     default void endHomeViewport() {}
     default void ambientBackdrop(float cardTop) {}
+    default void homeLighting(boolean light) {}
+    default void matrixPulse(boolean light) {}
+    default void matrixHalo(int style, boolean light, float focusX, float focusY, float strength,
+                            int weatherTint, float scroll) {}
+    default void homeGrid(float x0, float y0, float step, float r, int color, boolean light) {
+        grid(x0, y0, step, r, color);
+    }
     void rect(float x, float y, float w, float h, float r, int color);
     void stroke(float x, float y, float w, float h, float r, int color, float width, boolean dashed);
     /** Puntos del fondo, cada "step" desde (x0, y0) hasta llenar el lienzo. */

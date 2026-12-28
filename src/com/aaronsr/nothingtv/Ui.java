@@ -58,6 +58,11 @@ public final class Ui {
         public float pageReveal = 1, pageDirection, libraryReveal = 1, libraryDirection;
         public float cardsReveal = 1, cardsDirection, weatherReveal = 1, playerReveal = 1;
         public float focusReveal = 1, homeOffset;
+        static final int NEUTRAL = 0, MATRIX = 1, FLOATING = 2, FOCUS_HALO = 3, WEATHER_HALO = 4;
+        public int background;
+        public float haloX, haloStrength;
+        public String previousFavorite;
+        public float favoriteTint = 1;
         public int weatherCode;
         public List<String> catalog = new ArrayList<>(), titles = new ArrayList<>();
         /** "Auto", "Claro" u "Oscuro". */
@@ -108,8 +113,19 @@ public final class Ui {
         s.posterLoading = false;
         s.iconLoading = false;
         g.rect(0, 0, WIDTH, HEIGHT, 0, BG);
-        if (!s.library) g.ambientBackdrop(suggestionTop(s, s.row) - homeScrollTarget(s));
-        g.grid(18, 16, 34, 1.6f, DOTS);
+        if (s.library) {
+            g.grid(18, 16, 34, 1.6f, DOTS);
+        } else {
+            g.homeLighting(s.light);
+            if (s.background == State.NEUTRAL) g.ambientBackdrop(suggestionTop(s, s.row) - homeScrollTarget(s));
+            g.homeGrid(18, 16, 34, 1.6f, DOTS, s.light);
+            if (s.background == State.MATRIX) g.matrixPulse(s.light);
+            else if (s.background == State.FLOATING || (s.background == State.FOCUS_HALO && s.haloStrength > 0)
+                    || (s.background == State.WEATHER_HALO && !s.weather.isEmpty())) {
+                g.matrixHalo(s.background, s.light, s.haloX, favoritesTop(s) + 32, s.haloStrength,
+                        weatherTint(s), s.homeOffset);
+            }
+        }
         header(g, s);
         g.beginMotion(0, 84, WIDTH, HEIGHT, 22 * s.pageDirection * (1 - s.pageReveal),
                 0, .35f + .65f * s.pageReveal);
@@ -307,10 +323,17 @@ public final class Ui {
         else if ((c >= 71 && c <= 77) || c == 85 || c == 86) drops = SNOW;
         else if (c >= 51) drops = RAIN;
 
-        int tint = drops == STORM ? 0xFF8270B2 : drops == SNOW ? 0xFF9BBACD
-                : drops == RAIN ? 0xFF5C83B0 : icon == SUN || icon == PARTLY ? 0xFFD58E53
-                : icon == MOON ? 0xFF777FB4 : GREY;
-        matrix(g, icon, drops, s.light, tint);
+        matrix(g, icon, drops, s.light, weatherTint(s));
+    }
+
+    private static int weatherTint(State s) {
+        int code = s.weatherCode;
+        if (code >= 95) return 0xFF8270B2;
+        if ((code >= 71 && code <= 77) || code == 85 || code == 86) return 0xFF9BBACD;
+        if (code >= 51) return 0xFF5C83B0;
+        if (s.daylight && code <= 2) return 0xFFD58E53;
+        if (code <= 1) return 0xFF777FB4;
+        return GREY;
     }
 
     private static void weatherSetup(G g, State s) {
@@ -555,18 +578,43 @@ public final class Ui {
         }
     }
 
-    private static void apps(G g, State s) {
-        // Se reparte la altura disponible: con entradas HDMI el bloque va más compacto.
+    private static float favoritesTop(State s) {
         boolean cards = !s.programs.isEmpty() || !s.resumed.isEmpty() || s.suggestionsLoading;
-        float top = cards ? (s.inputs.isEmpty() ? 338 : 308)
-                : (s.inputs.isEmpty() ? 372 : 360);
+        return cards ? (s.inputs.isEmpty() ? 338 : 308) : (s.inputs.isEmpty() ? 372 : 360);
+    }
+
+    private static void apps(G g, State s) {
+        float top = favoritesTop(s);
         float tile = 120;
         for (int i = 0; i < s.apps.size(); i++) {
             String label = s.moving ? "‹ Mover ›" : s.labels.get(i);
-            appTile(g, s, s.apps.get(i), label, 68 + i * 136f,
-                    top, s.row == 1 && s.col == i, i, tile);
+            String pkg = s.apps.get(i);
+            boolean focused = s.row == 1 && s.col == i;
+            float amount = focused ? s.favoriteTint : pkg.equals(s.previousFavorite) ? 1 - s.favoriteTint : 0;
+            int accent = amount > 0 && !s.originalIcons ? favoriteAccent(pkg) : 0;
+            int ink = accent == 0 ? FG : blend(FG, accent, amount * (s.light ? .84f : .91f));
+            appTile(g, s, pkg, label, 68 + i * 136f, top, focused, i, tile, ink);
         }
         addFavorite(g, 68 + s.apps.size() * 136f, top, s.row == 1 && s.col == s.apps.size(), s.focusReveal, tile);
+    }
+
+    private static int favoriteAccent(String pkg) {
+        switch (pkg) {
+            case "com.netflix.ninja": return 0xFFE50914;
+            case "com.google.android.youtube.tv":
+            case "com.google.android.youtube.tvmusic":
+            case "io.gh.reisxd.tizentube.cobalt": return 0xFFFF3737;
+            case "com.amazon.amazonvideo.livingroom":
+            case "com.amazon.avod.thirdpartyclient": return 0xFF00A8E1;
+            case "com.spotify.tv.android": return 0xFF1ED760;
+            case "com.wbd.stream":
+            case "com.disney.disneyplus": return 0xFF506AEE;
+            case "com.stremio.one": return 0xFF7B5BF5;
+            case "org.jellyfin.androidtv": return 0xFF00A4DC;
+            case "tv.twitch.android.app": return 0xFF9146FF;
+            case "com.android.vending": return 0xFF24B86F;
+            default: return 0;
+        }
     }
 
     private static void addFavorite(G g, float x, float y, boolean focused, float focusReveal, float tile) {
@@ -585,7 +633,7 @@ public final class Ui {
         }
     }
 
-    private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index, float tile) {
+    private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index, float tile, int ink) {
         float size = tile;
         if (f) {
             float grow = 2 + 3 * s.focusReveal;
@@ -598,14 +646,14 @@ public final class Ui {
         if (s.originalIcons) g.icon(pkg, x, y, size, FG);
         else {
             float inner = size * 88f / 108f;
-            g.icon(pkg, x + (size - inner) / 2, y + (size - inner) / 2, inner, FG);
+            g.icon(pkg, x + (size - inner) / 2, y + (size - inner) / 2, inner, ink);
         }
         if (g.iconPending(pkg)) {
             g.rect(x, y, size, size, size / 2, base);
             skeletonDots(g, s, x + size * .15f, y + size * .15f, size * .7f, size * .7f, base, index);
             s.iconLoading = true;
         }
-        if (f) g.stroke(x, y, size, size, size / 2, FG, 2.5f, false);
+        if (f) g.stroke(x, y, size, size, size / 2, ink, 2.5f, false);
         if (f) {
             label = fit(g, label, 14, G.SANS, 147);
             g.text(label, x + size / 2 - g.measure(label, 14, G.SANS) / 2, y + size + 23, 14, G.SANS, FG);
@@ -659,7 +707,8 @@ public final class Ui {
         if (s.catalog.isEmpty()) g.text("Sin aplicaciones visibles", 68, 213, 24, G.SANS, FG);
         for (int i = start; i < Math.min(start + Navigation.PAGE, s.catalog.size()); i++) {
             float x = 120 + (i - start) % Navigation.COLS * 168, y = 132 + (i - start) / Navigation.COLS * 132;
-            appTile(g, s, s.catalog.get(i), s.titles.get(i), x, y, s.libraryTab < 0 && i == s.index, i, 96);
+            boolean focused = s.libraryTab < 0 && i == s.index;
+            appTile(g, s, s.catalog.get(i), s.titles.get(i), x, y, focused, i, 96, FG);
         }
         g.text("OK   Abrir       ·       Mantén OK   Editar favoritos u ocultar       ·       Atrás   Volver", 68, 696, 18, G.SANS, GREY);
     }

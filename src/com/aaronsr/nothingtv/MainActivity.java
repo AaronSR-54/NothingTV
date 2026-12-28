@@ -1076,6 +1076,25 @@ public class MainActivity extends Activity {
         screen.invalidate();
     }
 
+    private static final String[] BACKGROUNDS = {
+            "Neutro", "Matriz animada", "Halo flotante", "Halo al navegar", "Pulso del clima"
+    };
+    private static final List<String> BACKGROUND_KEYS = Arrays.asList(
+            "neutral", "matrix", "floating", "focus", "weather");
+    private AlertDialog optionsDialog;
+
+    private int backgroundStyle() {
+        return Math.max(0, BACKGROUND_KEYS.indexOf(prefs().getString("backgroundStyle", "neutral")));
+    }
+
+    private void chooseBackground() {
+        if (optionsDialog != null) optionsDialog.dismiss();
+        contextMenu("Fondo", BACKGROUNDS, choice -> {
+            prefs().edit().putString("backgroundStyle", BACKGROUND_KEYS.get(choice)).apply();
+            screen.invalidate();
+        }, backgroundStyle());
+    }
+
     private void options() {
         int dp = (int)(getResources().getDisplayMetrics().density + .5f);
         LinearLayout content = new LinearLayout(this);
@@ -1099,6 +1118,7 @@ public class MainActivity extends Activity {
         String iconLabel = "puntos".equals(iconMode) ? "PUNTOS"
                 : "originales".equals(iconMode) ? "ORIGINALES" : "LISOS";
         optionRow(look, "Iconos", "Estilo de los iconos de las apps", iconLabel, this::chooseIcons);
+        optionRow(look, "Fondo", "Estilo del fondo de Inicio", BACKGROUNDS[backgroundStyle()], this::chooseBackground);
 
         LinearLayout info = optionSection(content, "INFORMACIÓN");
         String city = prefs().getString("city", prefs().getString("location", ""));
@@ -1124,11 +1144,15 @@ public class MainActivity extends Activity {
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(content);
         int scrollHeight = (hidden.isEmpty() ? 460 : 530) * dp;
-        showMenu("Opciones", scroll, Math.min(scrollHeight,
+        optionsDialog = showMenu("Opciones", scroll, Math.min(scrollHeight,
                 (int)(getResources().getDisplayMetrics().heightPixels * .76f)), 720, -1);
     }
 
     private void contextMenu(String title, String[] choices, java.util.function.IntConsumer action) {
+        contextMenu(title, choices, action, 0);
+    }
+
+    private void contextMenu(String title, String[] choices, java.util.function.IntConsumer action, int selected) {
         int dp = (int)(getResources().getDisplayMetrics().density + .5f);
         LinearLayout items = new LinearLayout(this);
         items.setOrientation(LinearLayout.VERTICAL);
@@ -1142,7 +1166,7 @@ public class MainActivity extends Activity {
                 action.accept(choice);
             });
         }
-        items.getChildAt(0).requestFocus();
+        items.getChildAt(selected).requestFocus();
     }
 
     private AlertDialog showMenu(String heading, View content, int height, int maxWidth, long openingPress) {
@@ -1738,7 +1762,10 @@ public class MainActivity extends Activity {
         private final Motion weather = new Motion(1), player = new Motion(1), homeScroll = new Motion(0);
         private int lastFocus = Integer.MIN_VALUE, lastCatalogPage, lastCardsPage, lastWeather;
         private boolean hadCards, hadTrack;
-        private final Motion backdrop = new Motion(1);
+        private final Motion backdrop = new Motion(1), favoriteColor = new Motion(1);
+        private String tintedFavorite;
+        private final Motion haloX = new Motion(128), haloStrength = new Motion(0);
+        private boolean hadFocusHalo;
         private final Paint backdropPaint = new Paint(Paint.DITHER_FLAG);
         private Bitmap backdropPoster;
         private Shader previousBackdrop, currentBackdrop;
@@ -1865,6 +1892,35 @@ public class MainActivity extends Activity {
             else homeScroll.to(scrollTarget, 260);
             state.homeOffset = homeScroll.value;
 
+            String favorite = !state.library && state.row == 1 && state.col < state.apps.size()
+                    ? state.apps.get(state.col) : null;
+            if (!Objects.equals(tintedFavorite, favorite)) {
+                state.previousFavorite = tintedFavorite;
+                tintedFavorite = favorite;
+                if (first || state.library || !ValueAnimator.areAnimatorsEnabled()) favoriteColor.snap(1);
+                else favoriteColor.reveal(165);
+            }
+            boolean focusHalo = state.background == Ui.State.FOCUS_HALO && favorite != null;
+            if (focusHalo && (selection != lastFocus || !hadFocusHalo)) {
+                float center = 128 + state.col * 136f;
+                if (!ValueAnimator.areAnimatorsEnabled()) {
+                    haloX.snap(center);
+                    haloStrength.snap(.35f);
+                } else {
+                    if (hadFocusHalo) haloX.to(center, 340);
+                    else haloX.snap(center);
+                    haloStrength.snap(1);
+                    haloStrength.to(0, 2600);
+                }
+            } else if (!focusHalo && hadFocusHalo) {
+                haloStrength.snap(0);
+            }
+            hadFocusHalo = focusHalo;
+            state.haloX = haloX.value;
+            state.haloStrength = haloStrength.value;
+            state.favoriteTint = favoriteColor.value;
+            if (state.favoriteTint == 1) state.previousFavorite = null;
+
             if (first || !ValueAnimator.areAnimatorsEnabled()) {
                 tab.snap(state.library ? 1 : 0);
                 tabFocus.snap(tabSelected ? 1 : 0);
@@ -1916,6 +1972,10 @@ public class MainActivity extends Activity {
             player.snap(1);
             backdrop.snap(1);
             homeScroll.snap(0);
+            favoriteColor.snap(1);
+            haloX.snap(128);
+            haloStrength.snap(0);
+            hadFocusHalo = false;
             super.onDetachedFromWindow();
         }
 
@@ -1951,6 +2011,7 @@ public class MainActivity extends Activity {
             c.scale(s, s);
             iconMode = prefs().getString("icons", "lisos");
             state.originalIcons = "originales".equals(iconMode);
+            state.background = backgroundStyle();
             updateMotion();
             Ui.draw(this, state);
             if (state.posterLoading || state.iconLoading) animateLoading();
@@ -2058,21 +2119,136 @@ public class MainActivity extends Activity {
             canvas.drawCircle(cx, cy, r, paint);
         }
 
-        private android.graphics.BitmapShader dots;
+        private Shader lightWash, darkWash;
+
+        @Override public void homeLighting(boolean light) {
+            if (lightWash == null) {
+                lightWash = ovalLight(0xBFFFFFFF, 672, 138, 850, 455);
+                darkWash = ovalLight(0xFF28282A, 672, 138, 850, 455);
+            }
+            drawSurface(light ? lightWash : darkWash);
+        }
+
+        @Override public void matrixPulse(boolean light) {
+            boolean moving = hasWindowFocus() && ValueAnimator.areAnimatorsEnabled();
+            double phase = moving ? (SystemClock.uptimeMillis() % 16000) * (2 * Math.PI / 16000) : 0;
+            float peak = 666 + 484 * (float) Math.sin(phase);
+            int neutral = light ? 0x00343438 : 0x00C3C3CA;
+            fill(Color.WHITE);
+            for (int col = 0; col < 39; col++) {
+                float x = 18 + col * 34;
+                float distance = Math.abs(x - peak);
+                if (distance > 285) continue;
+                float strength = 1 - distance / 285;
+                float ridge = 202 + 82 * (float) Math.sin(x / 190 + phase);
+                for (int row = 2; row <= 13; row++) {
+                    float y = 16 + row * 34;
+                    float falloff = Math.max(0, 1 - Math.abs(y - ridge) / 160);
+                    float glow = strength * strength * falloff * falloff;
+                    if (glow < .025f) continue;
+                    boolean crest = Math.abs(y - ridge) < 17 && distance < 92;
+                    int alpha = Math.round(glow * (crest ? 130 : light ? 108 : 132));
+                    paint.setColor((alpha << 24) | (crest ? 0x00F33732 : neutral));
+                    canvas.drawCircle(x, y, 1.6f + glow * 2.45f, paint);
+                }
+            }
+            if (moving) postInvalidateDelayed(80);
+        }
+
+        @Override public void matrixHalo(int style, boolean light, float focusX, float focusY,
+                                         float strength, int weatherTint, float scroll) {
+            boolean moving = hasWindowFocus() && ValueAnimator.areAnimatorsEnabled();
+            float x, y, rx, ry, intensity;
+            int ink = light ? 0x404044 : 0xC4C4CA;
+            boolean loops = style != Ui.State.FOCUS_HALO;
+            if (style == Ui.State.FLOATING) {
+                double phase = moving ? (SystemClock.uptimeMillis() % 25000) * (2 * Math.PI / 25000) : 0;
+                x = 672 + 355 * (float) Math.sin(phase);
+                y = 187 + 35 * (float) Math.cos(phase);
+                rx = 298;
+                ry = 146;
+                intensity = light ? 58 : 66;
+            } else if (style == Ui.State.FOCUS_HALO) {
+                x = focusX;
+                y = focusY;
+                rx = 208;
+                ry = 107;
+                intensity = strength * (light ? 61 : 73);
+            } else {
+                double phase = moving ? (SystemClock.uptimeMillis() % 7000) * (2 * Math.PI / 7000) : 0;
+                float breath = .5f + .5f * (float) Math.cos(phase);
+                x = 955;
+                y = 214;
+                rx = 139 + 51 * breath;
+                ry = 92 + 35 * breath;
+                intensity = (light ? 61 : 79) * (.55f + .45f * breath);
+                ink = weatherTint & 0xFFFFFF;
+            }
+            if (loops) intensity *= Math.max(0, 1 - scroll / 170);
+            if (intensity < 1) return;
+            fill(Color.WHITE);
+            for (float dy = 16; dy <= 443; dy += 34) {
+                float ny = (dy - y) / ry;
+                if (Math.abs(ny) >= 1) continue;
+                for (float dx = 18; dx < Ui.WIDTH; dx += 34) {
+                    float nx = (dx - x) / rx;
+                    float falloff = 1 - nx * nx - ny * ny;
+                    if (falloff <= 0) continue;
+                    float glow = falloff * falloff;
+                    paint.setColor((Math.round(intensity * glow) << 24) | ink);
+                    canvas.drawCircle(dx, dy, 1.6f + .85f * glow, paint);
+                }
+            }
+            if (moving && loops) postInvalidateDelayed(80);
+        }
+
+        private Shader ovalLight(int center, float cx, float cy, float rx, float ry) {
+            int rgb = center & 0x00FFFFFF;
+            int middle = rgb | ((Color.alpha(center) / 2) << 24);
+            RadialGradient wash = new RadialGradient(0, 0, 1, new int[]{center, middle, rgb},
+                    new float[]{0, .54f, 1}, Shader.TileMode.CLAMP);
+            Matrix shape = new Matrix();
+            shape.setScale(rx, ry);
+            shape.postTranslate(cx, cy);
+            wash.setLocalMatrix(shape);
+            return wash;
+        }
+
+        private BitmapShader dots;
+        private Shader fadedDots;
         private int dotColor;
 
+        private void prepareDots(float x0, float y0, float step, float r, int color) {
+            if (dots != null && dotColor == color) return;
+            Bitmap tile = Bitmap.createBitmap((int) step, (int) step, Bitmap.Config.ARGB_8888);
+            fill(color);
+            new Canvas(tile).drawCircle(x0, y0, r, paint);
+            dots = new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+            fadedDots = null;
+            dotColor = color;
+        }
+
         @Override public void grid(float x0, float y0, float step, float r, int color) {
-            // Ui uses one fixed 34px tile in both themes.
-            if (dots == null || dotColor != color) {
-                Bitmap tile = Bitmap.createBitmap((int) step, (int) step, Bitmap.Config.ARGB_8888);
-                fill(color);
-                new Canvas(tile).drawCircle(x0, y0, r, paint);
-                android.graphics.Shader.TileMode repeat = android.graphics.Shader.TileMode.REPEAT;
-                dots = new android.graphics.BitmapShader(tile, repeat, repeat);
-                dotColor = color;
+            prepareDots(x0, y0, step, r, color);
+            drawSurface(dots);
+        }
+
+        @Override public void homeGrid(float x0, float y0, float step, float r, int color, boolean light) {
+            prepareDots(x0, y0, step, r, light ? color : 0xFF37373B);
+            if (fadedDots == null) {
+                int[] opacity = light ? new int[]{0x88000000, 0x61000000, 0x29000000, 0x0C000000}
+                        : new int[]{0xAA000000, 0x85000000, 0x43000000, 0x19000000};
+                Shader mask = new LinearGradient(0, 0, 0, Ui.HEIGHT, opacity,
+                        new float[]{0, .27f, .52f, 1}, Shader.TileMode.CLAMP);
+                fadedDots = new ComposeShader(dots, mask, PorterDuff.Mode.DST_IN);
             }
-            fill(0xffffffff);
-            paint.setShader(dots);
+            drawSurface(fadedDots);
+        }
+
+        private void drawSurface(Shader shader) {
+            fill(0xFFFFFFFF);
+            paint.setDither(true);
+            paint.setShader(shader);
             canvas.drawRect(0, 0, Ui.WIDTH, Ui.HEIGHT, paint);
         }
 
