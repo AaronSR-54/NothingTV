@@ -1,0 +1,6 @@
+.local.*
+out/
+references/
+device/
+upstream/
+*.class
