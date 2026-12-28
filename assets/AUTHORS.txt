@@ -1,4 +1,4 @@
-Punto TV
+NothingTV
 Based on Everything OS by DavidRedz10 (https://github.com/DavidRedz10/dot-tv-launcher)
 and CleanYourTV by Gathin (https://github.com/Gathin23/cleanyourtv).
 See LICENSE-0.txt, LICENSE-1.txt and OFL-Doto.txt. Outfit is not bundled.

@@ -15,7 +15,7 @@ mkdir "$log"
 echo "Resultados en $log"
 home() { adbtv shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; }
 home > "$log/home-before.txt"
-adbtv install --no-incremental -r out/PuntoTV.apk
+adbtv install --no-incremental -r out/NothingTV.apk
 home > "$log/home-after.txt"
 diff -u "$log"/home-{before,after}.txt
 active_user=$(adbtv shell am get-current-user | tr -d "\r")
@@ -33,7 +33,7 @@ adbtv shell am start -W -S -n "$pkg/.MainActivity" | tee "$log/launch.txt"
 sleep 2
 foreground() {
     adbtv shell dumpsys window | grep -E 'mCurrentFocus=.*com\.aaronsr\.punto/.*MainActivity' > /dev/null ||
-        { echo "Punto TV no tiene el foco. Prueba detenida."; exit 1; }
+        { echo "NothingTV no tiene el foco. Prueba detenida."; exit 1; }
 }
 shot() {
     foreground
@@ -63,7 +63,7 @@ shot vuelta
 adbtv shell dumpsys gfxinfo "$pkg" > "$log/gfxinfo.txt"
 collect
 trap - EXIT
-grep 'PuntoTV' "$log/logcat.txt" | tee "$log/focus.txt"
+grep 'NothingTV' "$log/logcat.txt" | tee "$log/focus.txt"
 grep -q 'home 0 ' "$log/focus.txt"
 grep -q 'library ' "$log/focus.txt"
 tail -1 "$log/focus.txt" | grep -q 'home 1 '

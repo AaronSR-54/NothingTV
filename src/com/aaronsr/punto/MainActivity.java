@@ -864,7 +864,7 @@ public class MainActivity extends Activity {
     }
 
     private void logFocus() {
-        android.util.Log.i("PuntoTV", state.library ? "library " + state.index
+        android.util.Log.i("NothingTV", state.library ? "library " + state.index
                 : "home " + state.row + " " + state.col);
     }
 
@@ -1076,7 +1076,7 @@ public class MainActivity extends Activity {
         String pkg = state.catalog.get(state.index);
         if (!held) { start(launchIntent(pkg)); return; }
         boolean pinned = state.apps.contains(pkg);
-        String[] choices = {pinned ? "Quitar de favoritos" : "Añadir a favoritos", "Ocultar en Punto TV", "Información"};
+        String[] choices = {pinned ? "Quitar de favoritos" : "Añadir a favoritos", "Ocultar en NothingTV", "Información"};
         new AlertDialog.Builder(this, dialogTheme()).setTitle(names.get(pkg)).setItems(choices, (dialog,i) -> {
             if (i == 2) {
                 start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + pkg)));
@@ -1140,7 +1140,7 @@ public class MainActivity extends Activity {
 
     /**
      * La figura de una app, guardada en disco para calcularla una sola vez. Se vuelve a calcular si se
-     * actualiza la app, Punto TV o el dibujo propio.
+     * actualiza la app, NothingTV o el dibujo propio.
      */
     private Mono mono(String pkg) {
         File dir = new File(getCacheDir(), "figuras");
