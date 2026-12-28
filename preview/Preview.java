@@ -75,5 +75,12 @@ public class Preview implements G {
         s.library = true; s.light = p.light = false; s.catalog.addAll(s.apps); s.titles.addAll(s.labels);
         Ui.draw(p, s);
         ImageIO.write(img, "png", new File("preview/biblioteca.png"));
+        s.library = false; s.suggestionsLoading = true; s.suggestionsSkeleton = true;
+        s.weather = ""; s.weatherLoading = true; s.anim = 700;
+        Ui.draw(p, s);
+        ImageIO.write(img, "png", new File("preview/cargando.png"));
+        s.light = p.light = true; s.themeMode = "Claro";
+        Ui.draw(p, s);
+        ImageIO.write(img, "png", new File("preview/cargando-claro.png"));
     }
 }

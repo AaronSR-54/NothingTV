@@ -13,10 +13,14 @@ public interface G {
     float measure(String s, float size, int font);
     /** Figura del icono de la app, de un solo color, centrada en el cuadro. */
     void icon(String pkg, float x, float y, float size, int color);
+    /** El icono se está preparando en segundo plano. */
+    default boolean iconPending(String pkg) { return false; }
     /** Carátula de lo que suena, en blanco y negro. No dibuja nada si no hay. */
     void cover(float x, float y, float size);
     default boolean poster(Ui.Program item, float x, float y, float width, float height) { return false; }
     default boolean poster(Ui.Program item, float x, float y, float width, float height, boolean selected) {
         return poster(item, x, y, width, height);
     }
+    /** El póster se está descargando; la tarjeta muestra un skeleton mientras tanto. */
+    default boolean posterPending(Ui.Program item) { return false; }
 }

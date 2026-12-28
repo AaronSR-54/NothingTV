@@ -80,6 +80,26 @@ public class MainActivity extends Activity {
     private Screen screen;
     private final List<String> inputIds = new ArrayList<String>();
     private long lastWeather;
+    private boolean animating;
+    private final Runnable loadingFrame = new Runnable() {
+        @Override public void run() {
+            if (!state.suggestionsSkeleton && !state.weatherLoading && !state.posterLoading && !state.iconLoading) {
+                animating = false;
+                return;
+            }
+            state.anim = SystemClock.uptimeMillis();
+            screen.invalidate();
+            handler.postDelayed(this, 80);
+        }
+    };
+    private final Runnable showSkeleton = new Runnable() {
+        @Override public void run() {
+            if (!state.suggestionsLoading || !state.programs.isEmpty()) return;
+            state.suggestionsSkeleton = true;
+            animateLoading();
+            screen.invalidate();
+        }
+    };
     private MediaController player;
     private Bitmap cover;
     private final Map<String,String> names = new HashMap<>();
@@ -148,6 +168,9 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(reloadPrograms);
         drop();
         handler.removeCallbacks(tick);
+        handler.removeCallbacks(showSkeleton);
+        handler.removeCallbacks(loadingFrame);
+        animating = false;
         unwatchMusic();
         unregisterReceiver(signal);
         handler.removeCallbacks(accessoryTick);
@@ -220,6 +243,7 @@ public class MainActivity extends Activity {
     private final ExecutorService posters = Executors.newFixedThreadPool(3);
     private final android.util.LruCache<String,Bitmap> images = new android.util.LruCache<>(32);
     private final Set<String> requested = new HashSet<>();
+    private final Set<String> failedPosters = new HashSet<>();
     private int suggestionGeneration;
     private List<Ui.Program> availablePrograms = Collections.emptyList();
 
@@ -231,9 +255,30 @@ public class MainActivity extends Activity {
         }
     };
 
+    /** Arranca la animación de carga a unos 12 fps, solo mientras hay algo esperando. */
+    private void animateLoading() {
+        if (animating || !(state.suggestionsSkeleton || state.weatherLoading || state.posterLoading || state.iconLoading)) return;
+        try {
+            if (Settings.Global.getFloat(getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f) {
+                state.anim = 0;
+                return;
+            }
+        } catch (Exception ignored) {}
+        animating = true;
+        state.anim = SystemClock.uptimeMillis();
+        handler.post(loadingFrame);
+    }
+
     private void refreshSuggestions() {
         int version = ++suggestionGeneration;
         requested.clear();
+        failedPosters.clear();
+        boolean enabled = prefs().getBoolean("suggestions", true);
+        handler.removeCallbacks(showSkeleton);
+        state.suggestionsLoading = enabled;
+        state.suggestionsSkeleton = false;
+        if (enabled && state.programs.isEmpty()) handler.postDelayed(showSkeleton, 250);
+        screen.invalidate();
         Map<String,String> visible = new HashMap<>(names);
         // TizenTube usa el canal de YouTube aunque su lanzador esté oculto.
         if (visible.containsKey(Suggestions.TIZEN))
@@ -318,6 +363,9 @@ public class MainActivity extends Activity {
     }
 
     private void showSuggestions(List<Ui.Program> cards) {
+        handler.removeCallbacks(showSkeleton);
+        state.suggestionsLoading = false;
+        state.suggestionsSkeleton = false;
         String current = state.programs.isEmpty() ? "" : state.programs.get(state.programIndex).link;
         state.programs = cards;
         state.programIndex = 0;
@@ -362,6 +410,7 @@ public class MainActivity extends Activity {
         wifi();
         network();
         screen.invalidate();
+        animateLoading();
     }
 
     private final TvInputManager.TvInputCallback inputChanges = new TvInputManager.TvInputCallback() {
@@ -755,6 +804,7 @@ public class MainActivity extends Activity {
         final String lat = prefs().getString("city_lat", ""), lon = prefs().getString("city_lon", "");
         if (city.isEmpty() && lat.isEmpty()) return;
         lastWeather = System.currentTimeMillis();
+        state.weatherLoading = true;
         final int request = weatherGeneration;
         new Thread() {
             @Override public void run() {
@@ -781,6 +831,7 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable() {
                     @Override public void run() {
                         if (request != weatherGeneration) return;
+                        state.weatherLoading = false;
                         if (w != null && !Double.isNaN(w.optDouble("temperature_2m"))) {
                             state.city = resolved.toUpperCase(Locale.ROOT);
                             state.weather = Math.round(w.optDouble("temperature_2m")) + "°C";
@@ -1237,6 +1288,7 @@ public class MainActivity extends Activity {
                     if (key.equals("location")) {
                         weatherGeneration++;
                         state.weather = "";
+                        state.weatherLoading = false;
                         lastWeather = 0;
                         change.putString("city", value).remove("city_lat").remove("city_lon");
                     }
@@ -1424,6 +1476,7 @@ public class MainActivity extends Activity {
             c.scale(s, s);
             state.originalIcons = "originales".equals(prefs().getString("icons", "lisos"));
             Ui.draw(this, state);
+            if (state.posterLoading || state.iconLoading) animateLoading();
             c.restore();
         }
 
@@ -1560,14 +1613,16 @@ public class MainActivity extends Activity {
             String key = item.pkg + "|" + item.image;
             Bitmap bitmap = images.get(key);
             if (bitmap == null) {
+                if (failedPosters.contains(key)) return false;
                 if (requested.add(key)) {
                     int version = suggestionGeneration;
                     posters.execute(() -> {
                         Bitmap raw = Suggestions.artwork(MainActivity.this, item);
                         Bitmap image = raw == null ? null : posterBitmap(raw, width, height);
                         handler.post(() -> {
-                            if (version != suggestionGeneration || image == null) return;
-                            images.put(key,image);
+                            if (version != suggestionGeneration) return;
+                            if (image == null) failedPosters.add(key);
+                            else images.put(key, image);
                             requested.remove(key);
                             invalidate();
                         });
@@ -1587,11 +1642,21 @@ public class MainActivity extends Activity {
             return true;
         }
 
+        @Override public boolean posterPending(Ui.Program item) {
+            if (item.image == null || item.image.isEmpty()) return false;
+            String key = item.pkg + "|" + item.image;
+            return images.get(key) == null && !failedPosters.contains(key);
+        }
+
         @Override public void cover(float x, float y, float size) {
             if (cover == null) return;
             fill(0xFFFFFFFF);
             paint.setFilterBitmap(true);
             canvas.drawBitmap(cover, null, box(x, y, size, size), paint);
+        }
+
+        @Override public boolean iconPending(String pkg) {
+            return pending.contains(pkg);
         }
 
         @Override public void icon(String pkg, float x, float y, float size, int color) {

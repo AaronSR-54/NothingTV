@@ -62,6 +62,18 @@ public final class Ui {
         /** Nombre que le puso el usuario a cada entrada, en el mismo orden; "" si no tiene. */
         public List<String> inputNames = new ArrayList<String>();
         public boolean light, originalIcons;
+        /** Se están leyendo recomendaciones; reserva la fila aunque el skeleton aún no se vea. */
+        public boolean suggestionsLoading;
+        /** Ya pasó la espera mínima: dibuja el skeleton animado. */
+        public boolean suggestionsSkeleton;
+        /** Se está consultando el clima; anima la matriz decorativa. */
+        public boolean weatherLoading;
+        /** Algún póster visible se está descargando. */
+        public boolean posterLoading;
+        /** Algún icono visible se está preparando. */
+        public boolean iconLoading;
+        /** Momento de la animación en milisegundos. */
+        public long anim;
         /** Barras de señal Wi-Fi (1 a 4); 0 si no hay Wi-Fi. */
         public List<Accessory> accessories = new ArrayList<>();
     }
@@ -72,11 +84,13 @@ public final class Ui {
 
     public static void draw(G g, State s) {
         theme(s.light);
+        s.posterLoading = false;
+        s.iconLoading = false;
         g.rect(0, 0, WIDTH, HEIGHT, 0, BG);
         g.grid(18, 16, 34, 1.6f, DOTS);
         if (s.library) { library(g, s); return; }
         header(g, s);
-        if (s.weather.isEmpty()) decorativeMatrix(g);
+        if (s.weather.isEmpty()) decorativeMatrix(g, s);
         else weather(g, s);
         clock(g, s);
         apps(g, s);
@@ -223,12 +237,20 @@ public final class Ui {
         matrix(g, icon, drops, s.light);
     }
 
-    private static void decorativeMatrix(G g) {
+    /** Matriz decorativa; mientras se consulta el clima, una onda recorre los puntos. */
+    private static void decorativeMatrix(G g, State s) {
+        double t = s.anim / 1000.0;
         for (int j = 0; j < 11; j++) {
             for (int i = 0; i < 24; i++) {
                 double d = Math.hypot(i - 8, j - 5);
                 float r = (float) Math.max(0.8, 5.2 - d * 0.55);
-                g.circle(WEATHER_LEFT + i * 14, 212 + (j - 5) * 14, r, d < 2.3 ? FG : ART);
+                int ink = d < 2.3 ? FG : ART;
+                if (s.weatherLoading) {
+                    double phase = i * 0.5 + j * 0.35 - t * Math.PI;
+                    float wave = (float) (0.5 + 0.5 * Math.sin(phase));
+                    ink = blend(BG, ink, 0.28f + 0.72f * wave);
+                }
+                g.circle(WEATHER_LEFT + i * 14, 212 + (j - 5) * 14, r, ink);
             }
         }
     }
@@ -322,7 +344,12 @@ public final class Ui {
     }
 
     private static void suggestions(G g, State s) {
-        if (s.programs.isEmpty()) return;
+        if (s.programs.isEmpty()) {
+            if (!s.suggestionsSkeleton) return;
+            g.text("PARA TI", 68, 476, 18, G.DOT_BOLD, GREY);
+            skeleton(g, s);
+            return;
+        }
         int first = s.programIndex / 5 * 5;
         g.text("PARA TI", 68, 476, 18, G.DOT_BOLD, GREY);
         if (s.row == 4) {
@@ -334,8 +361,12 @@ public final class Ui {
             float x = 68 + (i-first)*244;
             boolean selected = s.row == 4 && s.col == i;
             g.rect(x,488,232,124,22,selected ? FOCUS : CARD);
-            if (!g.poster(p,x,488,232,124,selected)) {
-                g.icon(p.pkg,x+94,498,44,FG);
+            boolean poster = g.poster(p,x,488,232,124,selected);
+            if (!poster) {
+                if (g.posterPending(p)) {
+                    s.posterLoading = true;
+                    skeletonDots(g, s, x, 488, 232, 124, selected ? FOCUS : CARD, i);
+                } else g.icon(p.pkg,x+94,498,44,FG);
             }
             // La fuente se reconoce por su marca, como los iconos de la fila de Inicio.
             // El doble fondo oscuro mantiene legible el icono sin tapar demasiado el cartel.
@@ -344,7 +375,7 @@ public final class Ui {
             g.rect(badgeX+2,496,32,28,14,0x660B0B0C);
             g.icon(p.pkg,badgeX+6,498,24,0xFFF4F4F4);
             if (selected) g.text(fit(g,p.title,16,G.SANS,204),x+14,594,16,G.SANS,0xFFF4F4F4);
-            if (p.progress > 0) {
+            if (poster && p.progress > 0) {
                 for (int d=0; d<48; d++)
                     g.circle(x+15+d*4.25f,603,d<Math.round(48*p.progress)?2.1f:1.35f,
                             d<Math.round(48*p.progress)?0xFFF33732:0xB3C9C9C6);
@@ -353,15 +384,42 @@ public final class Ui {
         }
     }
 
+    /** Cinco tarjetas vacías con una ola de puntos mientras llegan las recomendaciones. */
+    private static void skeleton(G g, State s) {
+        for (int i = 0; i < 5; i++) {
+            float x = 68 + i * 244;
+            g.rect(x, 488, 232, 124, 22, CARD);
+            skeletonDots(g, s, x, 488, 232, 124, CARD, i);
+        }
+    }
+
+    /** Ola de puntos que cubre toda la tarjeta en espera. */
+    private static void skeletonDots(G g, State s, float x, float y, float w, float h, int base, int index) {
+        double t = s.anim / 1000.0;
+        float step = 14;
+        int cols = Math.max(1, (int) ((w - 24) / step) + 1);
+        int rows = Math.max(1, (int) ((h - 24) / step) + 1);
+        float left = x + (w - (cols - 1) * step) / 2, top = y + (h - (rows - 1) * step) / 2;
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                double phase = (c + r * 0.7 + index * 2.2) * 0.72 - t * Math.PI * 2 / 1.6;
+                float wave = (float) (0.5 + 0.5 * Math.sin(phase));
+                g.circle(left + c * step, top + r * step, 2.4f,
+                        blend(base, GREY, 0.16f + 0.46f * wave));
+            }
+        }
+    }
+
     private static void apps(G g, State s) {
         for (int i = 0; i <= s.apps.size(); i++) {
             boolean library = i == s.apps.size();
             String label = library ? "Biblioteca" : s.moving ? "‹ Mover ›" : s.labels.get(i);
-            appTile(g, s, library ? null : s.apps.get(i), label, 68 + i * 137.3f, s.programs.isEmpty() ? 372 : 315, s.row == 1 && s.col == i);
+            appTile(g, s, library ? null : s.apps.get(i), label, 68 + i * 137.3f,
+                    s.programs.isEmpty() && !s.suggestionsLoading ? 372 : 315, s.row == 1 && s.col == i, i);
         }
     }
 
-    private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f) {
+    private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index) {
         float size = 108;
         if (f) { x -= 5; y -= 5; size += 10; }
         if (pkg == null) {
@@ -369,9 +427,15 @@ public final class Ui {
             for (int i = 0; i < 9; i++)
                 g.circle(x + size / 2 + (i % 3 - 1) * 18, y + size / 2 + (i / 3 - 1) * 18, 5, f ? FG : GREY);
         } else {
-            g.rect(x, y, size, size, 24, f ? FOCUS : CARD);
+            int base = f ? FOCUS : CARD;
+            g.rect(x, y, size, size, 24, base);
             if (s.originalIcons) g.icon(pkg, x, y, size, FG);
             else g.icon(pkg, x + size / 2 - 44, y + size / 2 - 44, 88, FG);
+            if (g.iconPending(pkg)) {
+                g.rect(x, y, size, size, 24, base);
+                skeletonDots(g, s, x, y, size, size, base, index);
+                s.iconLoading = true;
+            }
             if (f) g.stroke(x, y, size, size, 24, FG, 2.5f, false);
         }
         if (f) {
@@ -418,7 +482,7 @@ public final class Ui {
         if (s.catalog.isEmpty()) g.text("Sin aplicaciones visibles", 68, 213, 24, G.SANS, FG);
         for (int i = start; i < Math.min(start + Navigation.PAGE, s.catalog.size()); i++) {
             float x = 68 + (i - start) % Navigation.COLS * 204, y = 138 + (i - start) / Navigation.COLS * 171;
-            appTile(g, s, s.catalog.get(i), s.titles.get(i), x + 38, y + 2, i == s.index);
+            appTile(g, s, s.catalog.get(i), s.titles.get(i), x + 38, y + 2, i == s.index, i);
         }
         g.text("OK   Abrir       ·       Mantén OK   Editar favoritos u ocultar       ·       Atrás   Volver", 68, 696, 18, G.SANS, GREY);
     }
