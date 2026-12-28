@@ -1,0 +1,65 @@
+name: Publicar NothingTV
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag ya creado (por ejemplo v1.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Obtener la versión etiquetada
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Preparar Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Preparar Android SDK
+        uses: android-actions/setup-android@v4.0.4
+
+      - name: Instalar herramientas Android
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Restaurar la clave privada de firma
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.NOTHINGTV_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.NOTHINGTV_KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$SIGNING_KEYSTORE_BASE64" || { echo 'Falta el secreto NOTHINGTV_KEYSTORE_BASE64.' >&2; exit 1; }
+          test -n "$SIGNING_KEYSTORE_PASSWORD" || { echo 'Falta el secreto NOTHINGTV_KEYSTORE_PASSWORD.' >&2; exit 1; }
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > .local.jks
+          printf '%s' "$SIGNING_KEYSTORE_PASSWORD" > .local.pass
+          chmod 600 .local.jks .local.pass
+
+      - name: Compilar y firmar
+        run: PUNTO_SDK="$ANDROID_HOME" ./build.sh
+
+      - name: Comprobar que el tag coincide con la versión
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          expected="${RELEASE_TAG#v}"
+          actual=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging out/NothingTV.apk | sed -n "s/.*versionName='\\([^']*\\)'.*/\\1/p")
+          test "$actual" = "$expected" || {
+            echo "El tag $RELEASE_TAG no coincide con versionName $actual." >&2
+            exit 1
+          }
+
+      - name: Crear publicación
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          generate_release_notes: true
+          files: out/NothingTV.apk

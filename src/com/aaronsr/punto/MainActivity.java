@@ -3,6 +3,7 @@ package com.aaronsr.punto;
 import android.app.Activity;
 import android.app.AlarmManager;
 import android.app.PendingIntent;
+import android.app.ProgressDialog;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.app.AlertDialog;
@@ -13,6 +14,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.PackageInfo;
 import android.graphics.*;
 import android.graphics.drawable.Drawable;
 import android.net.ConnectivityManager;
@@ -60,6 +62,8 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 
 public class MainActivity extends Activity {
     private final Ui.State state = new Ui.State();
@@ -79,6 +83,8 @@ public class MainActivity extends Activity {
     private MediaController player;
     private Bitmap cover;
     private final Map<String,String> names = new HashMap<>();
+    private static final String RELEASE_API = "https://api.github.com/repos/AaronSR-54/NothingTV/releases/latest";
+    private static final String INSTALL_STATUS_ACTION = "com.aaronsr.punto.INSTALL_STATUS";
     private static final List<String> DEFAULTS = Arrays.asList("com.google.android.youtube.tv",
             "com.netflix.ninja", "com.amazon.amazonvideo.livingroom", "com.disney.disneyplus",
             "com.spotify.tv.android", "com.wbd.stream");
@@ -897,6 +903,8 @@ public class MainActivity extends Activity {
         int connected = state.accessories.size();
         optionRow(info, "Bluetooth", "Accesorios conectados y batería",
                 connected == 0 ? "NINGUNO" : connected + (connected == 1 ? " CONECTADO" : " CONECTADOS"), this::accessories);
+        LinearLayout system = optionSection(content, "SISTEMA");
+        optionRow(system, "Actualizaciones", "Buscar e instalar una versión nueva", "", this::checkForUpdate);
 
         Set<String> hidden = prefs().getStringSet("hidden", Collections.emptySet());
         if (!hidden.isEmpty()) {
@@ -935,6 +943,172 @@ public class MainActivity extends Activity {
             int width = Math.min((int)(getResources().getDisplayMetrics().widthPixels * .74f), 720*dp);
             dialog.getWindow().setLayout(width, -2);
         }
+    }
+
+    private void checkForUpdate() {
+        ProgressDialog progress = new ProgressDialog(this, dialogTheme());
+        progress.setMessage("Buscando actualizaciones…");
+        progress.setIndeterminate(true);
+        progress.setCancelable(false);
+        progress.show();
+        worker.execute(() -> {
+            try {
+                HttpURLConnection connection = (HttpURLConnection) new URL(RELEASE_API).openConnection();
+                connection.setConnectTimeout(12000);
+                connection.setReadTimeout(12000);
+                connection.setRequestProperty("Accept", "application/vnd.github+json");
+                connection.setRequestProperty("User-Agent", "NothingTV");
+                int status = connection.getResponseCode();
+                if (status == 404) throw new Exception("Aún no hay una versión publicada en GitHub.");
+                if (status < 200 || status >= 300) throw new Exception("GitHub respondió con el código " + status + ".");
+                BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), "UTF-8"));
+                StringBuilder body = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) body.append(line);
+                reader.close();
+                connection.disconnect();
+                JSONObject release = new JSONObject(body.toString());
+                String tag = release.optString("tag_name", "");
+                String assetUrl = null;
+                org.json.JSONArray assets = release.optJSONArray("assets");
+                if (assets != null) for (int i = 0; i < assets.length(); i++) {
+                    JSONObject asset = assets.getJSONObject(i);
+                    if ("NothingTV.apk".equalsIgnoreCase(asset.optString("name"))) {
+                        assetUrl = asset.optString("browser_download_url", null);
+                        break;
+                    }
+                }
+                if (assetUrl == null) throw new Exception("La última publicación no contiene NothingTV.apk.");
+                String installed = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                if (compareVersions(tag, installed) <= 0) {
+                    handler.post(() -> {
+                        progress.dismiss();
+                        new AlertDialog.Builder(this, dialogTheme()).setTitle("NothingTV está actualizado")
+                                .setMessage("Versión instalada: " + installed + "\nÚltima versión: " + tag)
+                                .setPositiveButton("Aceptar", null).show();
+                    });
+                    return;
+                }
+                String finalAssetUrl = assetUrl;
+                handler.post(() -> {
+                    progress.dismiss();
+                    new AlertDialog.Builder(this, dialogTheme()).setTitle("Actualización disponible")
+                            .setMessage("NothingTV " + tag + " está disponible.\n\nLa instalación conservará tus ajustes.")
+                            .setNegativeButton("Ahora no", null)
+                            .setPositiveButton("Descargar e instalar", (d, which) -> downloadUpdate(finalAssetUrl, tag))
+                            .show();
+                });
+            } catch (Exception error) {
+                handler.post(() -> {
+                    progress.dismiss();
+                    new AlertDialog.Builder(this, dialogTheme()).setTitle("No se pudo buscar")
+                            .setMessage(error.getMessage() == null ? "Comprueba la conexión e inténtalo de nuevo." : error.getMessage())
+                            .setPositiveButton("Aceptar", null).show();
+                });
+            }
+        });
+    }
+
+    private static int compareVersions(String a, String b) {
+        String[] left = a == null ? new String[0] : a.replaceFirst("^[vV]", "").split("[.+-]");
+        String[] right = b == null ? new String[0] : b.replaceFirst("^[vV]", "").split("[.+-]");
+        for (int i = 0; i < Math.max(left.length, right.length); i++) {
+            int x = i < left.length ? parseVersionPart(left[i]) : 0;
+            int y = i < right.length ? parseVersionPart(right[i]) : 0;
+            if (x != y) return Integer.compare(x, y);
+        }
+        return 0;
+    }
+
+    private static int parseVersionPart(String value) {
+        try { return Integer.parseInt(value.replaceAll("[^0-9].*$", "")); }
+        catch (Exception ignored) { return 0; }
+    }
+
+    private void downloadUpdate(String url, String tag) {
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this, dialogTheme()).setTitle("Permiso de instalación")
+                    .setMessage("Android necesita permiso para instalar NothingTV desde esta app. Actívalo y vuelve a pulsar Actualizaciones.")
+                    .setNegativeButton("Cancelar", null)
+                    .setPositiveButton("Abrir ajustes", (d, which) -> {
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(intent);
+                    }).show();
+            return;
+        }
+        ProgressDialog progress = new ProgressDialog(this, dialogTheme());
+        progress.setTitle("Actualizando NothingTV");
+        progress.setMessage("Descargando " + tag + "…");
+        progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progress.setIndeterminate(true);
+        progress.setCancelable(false);
+        progress.show();
+        worker.execute(() -> {
+            File apk = null;
+            try {
+                HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(30000);
+                connection.setInstanceFollowRedirects(true);
+                int length = connection.getContentLength();
+                handler.post(() -> { if (!isFinishing()) { progress.setIndeterminate(length <= 0); if (length > 0) progress.setMax(length); } });
+                File dir = getExternalFilesDir("updates");
+                if (dir == null) throw new Exception("No hay almacenamiento disponible.");
+                apk = new File(dir, "NothingTV.apk");
+                File partial = new File(dir, "NothingTV.apk.part");
+                InputStream input = connection.getInputStream();
+                FileOutputStream output = new FileOutputStream(partial);
+                byte[] buffer = new byte[32768];
+                int count, total = 0;
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count);
+                    total += count;
+                    if (length > 0) {
+                        int now = total;
+                        handler.post(() -> { if (!isFinishing()) progress.setProgress(now); });
+                    }
+                }
+                output.getFD().sync();
+                output.close();
+                input.close();
+                connection.disconnect();
+                if (!partial.renameTo(apk)) throw new Exception("No se pudo guardar el APK descargado.");
+                PackageInfo candidate = getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                if (candidate == null || !getPackageName().equals(candidate.packageName))
+                    throw new Exception("El archivo descargado no es una actualización válida de NothingTV.");
+                PackageInfo current = getPackageManager().getPackageInfo(getPackageName(), 0);
+                long candidateCode = android.os.Build.VERSION.SDK_INT >= 28 ? candidate.getLongVersionCode() : candidate.versionCode;
+                long currentCode = android.os.Build.VERSION.SDK_INT >= 28 ? current.getLongVersionCode() : current.versionCode;
+                if (candidateCode <= currentCode) throw new Exception("La versión descargada no es más nueva que la instalada.");
+                int sessionId = getPackageManager().getPackageInstaller().createSession(
+                        new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+                android.content.pm.PackageInstaller installer = getPackageManager().getPackageInstaller();
+                android.content.pm.PackageInstaller.Session session = installer.openSession(sessionId);
+                InputStream fileIn = new java.io.FileInputStream(apk);
+                OutputStream sessionOut = session.openWrite("NothingTV.apk", 0, apk.length());
+                byte[] chunk = new byte[32768];
+                while ((count = fileIn.read(chunk)) != -1) sessionOut.write(chunk, 0, count);
+                session.fsync(sessionOut);
+                fileIn.close();
+                sessionOut.close();
+                Intent statusIntent = new Intent(this, UpdateInstallReceiver.class).setAction(INSTALL_STATUS_ACTION);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+                PendingIntent callback = PendingIntent.getBroadcast(this, sessionId, statusIntent, flags);
+                session.commit(callback.getIntentSender());
+                session.close();
+                handler.post(() -> progress.dismiss());
+            } catch (Exception error) {
+                if (apk != null) apk.delete();
+                String message = error.getMessage() == null ? "Comprueba la conexión e inténtalo de nuevo." : error.getMessage();
+                handler.post(() -> {
+                    progress.dismiss();
+                    new AlertDialog.Builder(this, dialogTheme()).setTitle("No se pudo actualizar")
+                            .setMessage(message).setPositiveButton("Aceptar", null).show();
+                });
+            }
+        });
     }
 
     private LinearLayout optionSection(LinearLayout parent, String title) {
