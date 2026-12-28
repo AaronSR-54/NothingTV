@@ -29,7 +29,7 @@ collect() {
     cat "$log/warnings.txt"
 }
 trap 'collect || true' EXIT
-adbtv shell am start -W -S -n "$pkg/.MainActivity" | tee "$log/launch.txt"
+adbtv shell am start -W -n "$pkg/.MainActivity" | tee "$log/launch.txt"
 sleep 2
 foreground() {
     adbtv shell dumpsys window | awk -v component="$pkg/" '/mCurrentFocus=/ { if (index($0, component) && index($0, "MainActivity")) found=1 } END { exit !found }' ||
