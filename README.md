@@ -20,6 +20,7 @@ El script de prueba exige el modelo Thomson 240G. Instala el APK firmado, compru
 - Mantén OK en una entrada HDMI para darle nombre. Se muestran hasta cuatro entradas físicas detectadas.
 - Biblioteca muestra 18 apps por página. Avanza con las flechas. Mantén OK para fijar, quitar, ocultar solo en NothingTV o consultar información. Atrás vuelve. El botón Y de un gamepad abre directamente la biblioteca.
 - Menú u Opciones permite elegir iconos lisos, de puntos u originales, cambiar nombre y ciudad, recuperar las apps ocultas o ir a Ajustes de Android. Una ciudad vacía desactiva el clima. Al configurarla se consulta Open-Meteo por HTTPS. La hora sigue el formato del sistema.
+- Opciones → Sistema → Actualizaciones consulta la última versión de GitHub Releases. Descarga `NothingTV.apk` y abre el instalador de Android; la primera vez puede pedir permiso para instalar apps desconocidas.
 - Con una sesión de Spotify visible, los controles de reproducción aparecen abajo a la derecha. Se puede seguir entrando desde Opciones. El acceso a notificaciones, el administrador para el temporizador aproximado y el salvapantallas son opcionales y no se activan al instalar.
 - Atrás desde el inicio sale de NothingTV.
 
@@ -33,6 +34,8 @@ Se necesita JDK 21, zip, OpenSSL, plataforma Android 35 y Build Tools 35.0.0. El
 ```
 
 La primera compilación crea la clave local .local.jks y su contraseña .local.pass. Conserva ambas en privado para poder actualizar la instalación. El APK se genera en out/NothingTV.apk. Las imágenes de preview/ son simulaciones Java2D con datos de ejemplo e iniciales. Las pruebas JVM cubren navegación, límites de página y persistencia del orden. No verifican los servicios Android ni el rendimiento de la TV.
+
+Para futuras publicaciones, incrementa `versionCode` y `versionName` en `AndroidManifest.xml`, crea y sube un tag como `v1.2.0`, y ejecuta Actions → Publicar NothingTV con ese tag. El workflow compila, valida que tag y `versionName` coincidan y adjunta `NothingTV.apk` al release. Necesita los secretos `NOTHINGTV_KEYSTORE_BASE64` y `NOTHINGTV_KEYSTORE_PASSWORD`, cargados desde la `.local.jks` y `.local.pass` privadas. Nunca añadas esos archivos al repositorio. Usa siempre la misma clave con la que se instaló la app; si cambia, Android rechazará la actualización.
 
 ## Procedencia
 
