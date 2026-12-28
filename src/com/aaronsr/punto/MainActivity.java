@@ -1,0 +1,1526 @@
+package com.aaronsr.punto;
+
+import android.app.Activity;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.app.admin.DevicePolicyManager;
+import android.content.ComponentName;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.*;
+import android.graphics.drawable.Drawable;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.media.tv.TvContract;
+import android.media.tv.TvInputInfo;
+import android.media.tv.TvInputManager;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.SystemClock;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.view.ContextThemeWrapper;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
+import android.widget.TextView;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.Gravity;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.ColorDrawable;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+
+
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.io.FileOutputStream;
+
+public class MainActivity extends Activity {
+    private final Ui.State state = new Ui.State();
+    private final Handler handler = new Handler();
+    private final Map<String, Bitmap> icons = new LinkedHashMap<String, Bitmap>(48, .75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> item) { return size() > 40; }
+    };
+    private static final int DOTS = 44;
+    private final Set<String> pending = new HashSet<String>();
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    /** Sube cuando se vacían los iconos, para descartar los que aún se estaban preparando. */
+    private int generation;
+    private final RectF box = new RectF();
+    private Screen screen;
+    private final List<String> inputIds = new ArrayList<String>();
+    private long lastWeather;
+    private MediaController player;
+    private Bitmap cover;
+    private final Map<String,String> names = new HashMap<>();
+    private static final List<String> DEFAULTS = Arrays.asList("com.google.android.youtube.tv",
+            "com.netflix.ninja", "com.amazon.amazonvideo.livingroom", "com.disney.disneyplus",
+            "com.spotify.tv.android", "com.wbd.stream");
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            refresh();
+            // Justo al cambiar el minuto, para que la hora grande no se atrase.
+            handler.postDelayed(this, 60050 - System.currentTimeMillis() % 60000);
+        }
+    };
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+
+        getExternalFilesDir("icons");
+
+        screen = new Screen(this);
+        setContentView(screen);
+        screen.requestFocus();
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences("config", 0);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        String deviceName = null;
+        try {
+            deviceName = Settings.Global.getString(getContentResolver(), "device_name");
+        } catch (SecurityException ignored) { /* Algunos fabricantes restringen la lectura. */ }
+        if (deviceName == null || deviceName.trim().isEmpty()) deviceName = android.os.Build.MODEL;
+        state.deviceName = deviceName.trim().toUpperCase(java.util.Locale.ROOT);
+        try {
+            getContentResolver().registerContentObserver(TvContract.PreviewPrograms.CONTENT_URI, true, programObserver);
+        } catch (SecurityException ignored) {}
+        loadApps();
+        loadInputs();
+        TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
+        if (tim != null) tim.registerCallback(inputChanges, handler);
+        handler.post(tick);
+        logFocus();
+        watchMusic();
+        IntentFilter filter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
+        handler.post(accessoryTick);
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(signal, filter, RECEIVER_NOT_EXPORTED);
+        else registerReceiver(signal, filter);
+    }
+
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        generation++;
+        worker.shutdownNow();
+        posters.shutdownNow();
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        getContentResolver().unregisterContentObserver(programObserver);
+        handler.removeCallbacks(reloadPrograms);
+        drop();
+        handler.removeCallbacks(tick);
+        unwatchMusic();
+        unregisterReceiver(signal);
+        handler.removeCallbacks(accessoryTick);
+        accessoryGeneration++;
+        TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
+        if (tim != null) tim.unregisterCallback(inputChanges);
+    }
+
+    private Intent launchIntent(String pkg) {
+        PackageManager pm = getPackageManager();
+        Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
+        return i != null ? i : pm.getLaunchIntentForPackage(pkg);
+    }
+
+    private String label(String pkg) {
+        try {
+            PackageManager pm = getPackageManager();
+            return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+        } catch (Exception e) {
+            return pkg;
+        }
+    }
+
+    private List<String> installed() {
+        LinkedHashSet<String> out = new LinkedHashSet<String>();
+        for (String category : new String[] {Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+            Intent q = new Intent(Intent.ACTION_MAIN).addCategory(category);
+            for (ResolveInfo r : getPackageManager().queryIntentActivities(q, 0))
+                if (!r.activityInfo.packageName.equals(getPackageName())) out.add(r.activityInfo.packageName);
+        }
+        return new ArrayList<String>(out);
+    }
+
+    private void loadApps() {
+        String focused = state.row == 1 && state.col < state.apps.size() ? state.apps.get(state.col) : null;
+        String selected = state.index < state.catalog.size() ? state.catalog.get(state.index) : null;
+        Set<String> hidden = prefs().getStringSet("hidden", Collections.emptySet());
+        names.clear();
+        state.catalog.clear();
+        state.titles.clear();
+        for (String pkg : installed()) {
+            if (hidden.contains(pkg)) continue;
+            names.put(pkg, label(pkg));
+            state.catalog.add(pkg);
+        }
+        Collections.sort(state.catalog, (a,b) -> names.get(a).compareToIgnoreCase(names.get(b)));
+        for (String pkg : state.catalog) state.titles.add(names.get(pkg));
+        state.index = state.catalog.contains(selected) ? state.catalog.indexOf(selected)
+                : Math.max(0, Math.min(state.index, state.catalog.size() - 1));
+
+        Order saved = Order.load(Order.file(this));
+        List<String> wanted = Order.docked(saved, DEFAULTS) >= 0 ? saved.keys : DEFAULTS;
+        state.apps.clear();
+        state.labels.clear();
+        LinkedHashSet<String> keys = new LinkedHashSet<>(wanted);
+        if (wanted == DEFAULTS) keys.addAll(state.catalog);
+        for (String key : keys) {
+            if (names.containsKey(key)) {
+                state.apps.add(key);
+                state.labels.add(names.get(key));
+                if (state.apps.size() == Ui.MAX_APPS) break;
+            }
+        }
+        if (focused != null && state.apps.contains(focused)) state.col = state.apps.indexOf(focused);
+        state.col = Math.max(0, Math.min(state.col, Ui.columns(state, state.row) - 1));
+        if (state.row == 1) state.lastApp = state.col;
+        refreshSuggestions();
+    }
+
+    private final ExecutorService posters = Executors.newFixedThreadPool(3);
+    private final android.util.LruCache<String,Bitmap> images = new android.util.LruCache<>(32);
+    private final Set<String> requested = new HashSet<>();
+    private int suggestionGeneration;
+    private List<Ui.Program> availablePrograms = Collections.emptyList();
+
+    private final Runnable reloadPrograms = this::refreshSuggestions;
+    private final android.database.ContentObserver programObserver = new android.database.ContentObserver(handler) {
+        @Override public void onChange(boolean selfChange) {
+            handler.removeCallbacks(reloadPrograms);
+            handler.postDelayed(reloadPrograms, 1000);
+        }
+    };
+
+    private void refreshSuggestions() {
+        int version = ++suggestionGeneration;
+        requested.clear();
+        Map<String,String> visible = new HashMap<>(names);
+        // TizenTube usa el canal de YouTube aunque su lanzador esté oculto.
+        if (visible.containsKey(Suggestions.TIZEN))
+            visible.putIfAbsent(Suggestions.YOUTUBE, "YouTube");
+        posters.execute(() -> {
+            List<Ui.Program> cards = Suggestions.read(getContentResolver(), visible);
+            handler.post(() -> {
+                if (version != suggestionGeneration || isDestroyed()) return;
+                availablePrograms = cards;
+                filterSuggestions();
+            });
+        });
+    }
+
+    private void filterSuggestions() {
+        Set<String> selected = prefs().getStringSet("suggestionApps", null);
+        List<Ui.Program> cards = new ArrayList<>();
+        if (prefs().getBoolean("suggestions",true)) {
+            boolean tizen = selected != null && selected.contains(Suggestions.TIZEN)
+                    && names.containsKey(Suggestions.TIZEN);
+            for (Ui.Program p : availablePrograms) {
+                if (tizen && Suggestions.YOUTUBE.equals(p.pkg)) {
+                    Ui.Program video = Suggestions.viaTizen(p);
+                    if (video != null) cards.add(video);
+                } else if (names.containsKey(p.pkg) && (selected == null || selected.contains(p.pkg))) cards.add(p);
+            }
+        }
+        showSuggestions(cards);
+    }
+
+    private void chooseSuggestions() {
+        Set<String> sources = new HashSet<>();
+        for (Ui.Program p : availablePrograms) sources.add(p.pkg);
+        boolean hasVideos = availablePrograms.stream().anyMatch(p ->
+                Suggestions.YOUTUBE.equals(p.pkg) && Suggestions.viaTizen(p) != null);
+        sources.add(Suggestions.TIZEN);
+        sources.add(Suggestions.YOUTUBE);
+        List<String> packages = new ArrayList<>(state.catalog);
+        packages.retainAll(sources);
+        Set<String> saved = prefs().getStringSet("suggestionApps", null);
+        String[] labels = new String[packages.size()+1];
+        boolean[] checked = new boolean[labels.length];
+        labels[0] = "Mostrar la fila en Inicio";
+        checked[0] = prefs().getBoolean("suggestions",true);
+        for (int i=0; i<packages.size(); i++) {
+            String pkg = packages.get(i);
+            boolean tizen = Suggestions.TIZEN.equals(pkg);
+            labels[i+1] = tizen ? (hasVideos ? "TizenTube (YouTube)" : "TizenTube · Sin vídeos") : names.get(pkg);
+            checked[i+1] = saved == null ? !tizen : saved.contains(pkg);
+        }
+        new AlertDialog.Builder(this, dialogTheme()).setTitle("Para ti")
+                .setMultiChoiceItems(labels,checked,(dialog,i,value) -> {
+                    checked[i] = value;
+                    if (i == 0 || !value) return;
+                    String pkg = packages.get(i-1);
+                    if (!Suggestions.YOUTUBE.equals(pkg) && !Suggestions.TIZEN.equals(pkg)) return;
+                    int other = packages.indexOf(Suggestions.YOUTUBE.equals(pkg)
+                            ? Suggestions.TIZEN : Suggestions.YOUTUBE) + 1;
+                    if (other > 0) {
+                        checked[other] = false;
+                        ((AlertDialog)dialog).getListView().setItemChecked(other,false);
+                    }
+                })
+                .setNegativeButton("Cancelar",null)
+                .setPositiveButton("Guardar",(dialog,which) -> {
+                    Set<String> selected = saved == null ? new HashSet<>() : new HashSet<>(saved);
+                    selected.removeAll(packages);
+                    if (packages.contains(Suggestions.TIZEN) || packages.contains(Suggestions.YOUTUBE)) {
+                        selected.remove(Suggestions.TIZEN);
+                        selected.remove(Suggestions.YOUTUBE);
+                    }
+                    boolean all = true;
+                    for (int i=0; i<packages.size(); i++) {
+                        if (checked[i+1]) selected.add(packages.get(i));
+                        else all = false;
+                    }
+                    SharedPreferences.Editor edit = prefs().edit().putBoolean("suggestions",checked[0]);
+                    if (saved != null || !all || selected.contains(Suggestions.TIZEN)) edit.putStringSet("suggestionApps",selected);
+                    edit.apply();
+                    filterSuggestions();
+                }).show();
+    }
+
+    private void showSuggestions(List<Ui.Program> cards) {
+        String current = state.programs.isEmpty() ? "" : state.programs.get(state.programIndex).link;
+        state.programs = cards;
+        state.programIndex = 0;
+        for (int i=0; i<cards.size(); i++)
+            if (cards.get(i).link.equals(current)) state.programIndex = i;
+        if (state.row == 4) {
+            if (cards.isEmpty()) { state.row = 1; state.col = state.lastApp; }
+            else state.col = state.programIndex;
+        }
+        screen.invalidate();
+    }
+
+    private void openProgram() {
+        Ui.Program item = state.programs.get(state.col);
+        Intent i = Suggestions.intent(this,item);
+        if (i == null) {
+            notice("Abriendo " + item.app);
+            i = launchIntent(item.pkg);
+        }
+        start(i);
+    }
+
+    private void saveOrder(List<String> apps) {
+        if (!Order.save(Order.file(this), new Order(Order.dockKey(DEFAULTS), apps, apps.size())))
+            notice("No se pudo guardar el orden");
+    }
+
+    private void notice(String message) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private void refresh() {
+        Calendar c = Calendar.getInstance();
+        int hour = c.get(Calendar.HOUR_OF_DAY);
+        boolean use24 = android.text.format.DateFormat.is24HourFormat(this);
+        state.time = use24 ? String.format(Locale.ROOT, "%02d:%02d", hour, c.get(Calendar.MINUTE)) : Ui.clock12(c);
+        state.ampm = use24 ? "" : Ui.ampm(c);
+        state.date = Ui.date(c);
+        theme();
+        timer();
+
+        wifi();
+        network();
+        screen.invalidate();
+    }
+
+    private final TvInputManager.TvInputCallback inputChanges = new TvInputManager.TvInputCallback() {
+        @Override
+        public void onInputAdded(String str) {
+            reloadInputs();
+        }
+
+        @Override
+        public void onInputRemoved(String str) {
+            reloadInputs();
+        }
+    };
+
+    private void theme() {
+        String string = prefs().getString("theme", "auto");
+        int i = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        state.light = "claro".equals(string) || ("auto".equals(string) && i >= 6 && i < 18);
+        state.themeMode = "claro".equals(string) ? "Claro" : "oscuro".equals(string) ? "Oscuro" : "Auto";
+    }
+
+    private PendingIntent sleepAlarm(int i) {
+        return PendingIntent.getBroadcast(this, 0, new Intent(this, SleepAdmin.class).setAction("com.aaronsr.punto.SLEEP"), i | PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private DevicePolicyManager policy() {
+        return (DevicePolicyManager) getSystemService("device_policy");
+    }
+
+    private void timer() {
+        String str;
+        DevicePolicyManager devicePolicyManagerPolicy = policy();
+        
+        if (devicePolicyManagerPolicy == null || !devicePolicyManagerPolicy.isAdminActive(new ComponentName(this, SleepAdmin.class))) {
+            str = null;
+        } else {
+            str = sleepAlarm(PendingIntent.FLAG_NO_CREATE) == null ? "Apagar" : "Apaga " + prefs().getString("sleep_at", "");
+        }
+        state.timer = str;
+    }
+
+    private void nextTimer() {
+        AlarmManager alarmManager = (AlarmManager) getSystemService("alarm");
+        PendingIntent pendingIntentSleepAlarm = sleepAlarm(PendingIntent.FLAG_NO_CREATE);
+        int i = pendingIntentSleepAlarm != null ? prefs().getInt("sleep_min", 0) == 30 ? 60 : 0 : 30;
+        if (pendingIntentSleepAlarm != null) {
+            alarmManager.cancel(pendingIntentSleepAlarm);
+            pendingIntentSleepAlarm.cancel();
+        }
+        if (i > 0) {
+            alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + (i * 60000), sleepAlarm(0));
+            Calendar calendar = Calendar.getInstance();
+            calendar.add(Calendar.MINUTE, i);
+            prefs().edit().putInt("sleep_min", i).putString("sleep_at", Ui.clock12(calendar) + " " + Ui.ampm(calendar)).apply();
+        }
+        timer();
+    }
+
+    private void drop() {
+        if (state.moving) {
+            state.moving = false;
+            saveOrder(state.apps);
+            state.lastApp = state.col;
+            this.screen.invalidate();
+        }
+    }
+
+    private void loadInputs() {
+        this.inputIds.clear();
+        state.inputs.clear();
+        state.inputNames.clear();
+        TvInputManager tvInputManager = (TvInputManager) getSystemService("tv_input");
+        if (tvInputManager != null) {
+            ArrayList<TvInputInfo> arrayList = new ArrayList<>(tvInputManager.getTvInputList());
+            Collections.sort(arrayList, new java.util.Comparator<TvInputInfo>() {
+                @Override
+                public int compare(TvInputInfo tvInputInfo, TvInputInfo tvInputInfo2) {
+                    return tvInputInfo.getId().compareTo(tvInputInfo2.getId());
+                }
+            });
+            for (TvInputInfo tvInputInfo : arrayList) {
+                if (tvInputInfo.getType() == TvInputInfo.TYPE_HDMI && tvInputInfo.getParentId() == null && this.inputIds.size() != 4) {
+                    CharSequence charSequenceLoadLabel = tvInputInfo.loadLabel(this);
+                    this.inputIds.add(tvInputInfo.getId());
+                    state.inputs.add(charSequenceLoadLabel == null ? "HDMI " + this.inputIds.size() : charSequenceLoadLabel.toString());
+                    state.inputNames.add(prefs().getString("input_" + tvInputInfo.getId(), ""));
+                }
+            }
+        }
+        if (state.row == 2 && state.inputs.isEmpty()) {
+            state.row = 1;
+        }
+        state.col = Math.max(0, Math.min(state.col, Ui.columns(state, state.row) - 1));
+    }
+
+    private void reloadInputs() {
+        loadInputs();
+        this.screen.invalidate();
+    }
+
+    private void renameInput(int i) {
+        final String str = this.inputIds.get(i);
+        final EditText editText = new EditText(new ContextThemeWrapper(this, dialogTheme()));
+        editText.setSingleLine(true);
+        editText.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        editText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(16)});
+        editText.setHint("Ej: Nintendo");
+        editText.setText(prefs().getString("input_" + str, ""));
+        editText.setSelection(editText.length());
+        final Runnable runnable = new Runnable() {
+            @Override
+            public void run() {
+                prefs().edit().putString("input_" + str, editText.getText().toString().trim()).apply();
+                reloadInputs();
+            }
+        };
+        final AlertDialog alertDialogCreate = new AlertDialog.Builder(this, dialogTheme()).setTitle("Nombre para " + state.inputs.get(i)).setView(editText).setPositiveButton("Guardar", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialogInterface, int i2) {
+                runnable.run();
+            }
+        }).setNegativeButton("Cancelar", (DialogInterface.OnClickListener) null).create();
+        editText.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView textView, int i2, KeyEvent keyEvent) {
+                if (i2 != EditorInfo.IME_ACTION_DONE) {
+                    return false;
+                }
+                runnable.run();
+                alertDialogCreate.dismiss();
+                return true;
+            }
+        });
+        alertDialogCreate.show();
+    }
+
+    private int dialogTheme() {
+        return state.light ? android.R.style.Theme_Material_Light_Dialog_Alert : android.R.style.Theme_Material_Dialog_Alert;
+    }
+
+    private void openInput(String str) {
+        Intent intent = new Intent("android.intent.action.VIEW", TvContract.buildChannelUriForPassthroughInput(str));
+        List<Intent> arrayList = new ArrayList<>();
+        ResolveInfo resolveInfoResolveActivity = getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+        if (resolveInfoResolveActivity != null && "com.google.android.tv.inputplayer".equals(resolveInfoResolveActivity.activityInfo.packageName)) {
+            arrayList.add(new Intent(intent).setClassName(resolveInfoResolveActivity.activityInfo.packageName, resolveInfoResolveActivity.activityInfo.name));
+        }
+        arrayList.add(new Intent(intent).setClassName("com.android.tv", "com.android.tv.MainActivity"));
+        arrayList.add(new Intent(intent).setClassName("com.droidlogic.android.tv", "com.android.tv.TvActivity"));
+        arrayList.add(intent);
+        for (Intent candidate : arrayList) {
+            try {
+                startActivity(candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            } catch (Exception e) {
+            }
+        }
+    }
+
+    private int accessoryGeneration;
+    private final Runnable accessoryTick = new Runnable() {
+        @Override public void run() {
+            int request = ++accessoryGeneration;
+            worker.execute(() -> {
+                List<Ui.Accessory> items = Accessories.connected(MainActivity.this);
+                handler.post(() -> {
+                    if (request != accessoryGeneration) return;
+                    state.accessories = items;
+                    screen.invalidate();
+                    handler.postDelayed(accessoryTick, 10000);
+                });
+            });
+        }
+    };
+
+    private void accessories() {
+        if (android.os.Build.VERSION.SDK_INT >= 31 &&
+                checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT"}, 42);
+            return;
+        }
+        List<String> rows = new ArrayList<>();
+        for (Ui.Accessory item : state.accessories)
+            rows.add(item.name + (item.level().isEmpty() ? "" : "   ·   " + item.level()));
+        new AlertDialog.Builder(this, dialogTheme()).setTitle("Bluetooth")
+                .setMessage(rows.isEmpty() ? "Sin otros accesorios conectados" : android.text.TextUtils.join("\n", rows))
+                .setNegativeButton("Cerrar", null)
+                .setPositiveButton("Ajustes rápidos", (dialog, i) -> quickSettings()).show();
+    }
+
+    private void wifi() {
+        NetworkInfo n = ((ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).getActiveNetworkInfo();
+        state.network = n == null || !n.isConnected() ? "Sin red"
+                : n.getType() == ConnectivityManager.TYPE_WIFI ? "Wi-Fi" : "Ethernet";
+        if (!"Wi-Fi".equals(state.network)) return;
+        try {
+            WifiManager manager = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            WifiInfo info = manager == null ? null : manager.getConnectionInfo();
+            String ssid = info == null ? null : info.getSSID();
+            if (ssid == null || WifiManager.UNKNOWN_SSID.equals(ssid)) return;
+            if (ssid.length() >= 2 && ssid.startsWith("\"") && ssid.endsWith("\""))
+                ssid = ssid.substring(1, ssid.length() - 1);
+            if (!ssid.isEmpty()) state.network = ssid;
+        } catch (SecurityException ignored) { /* Conservar la etiqueta Wi-Fi. */ }
+    }
+
+    private final BroadcastReceiver signal = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            wifi();
+            screen.invalidate();
+        }
+    };
+
+    private final List<MediaController> observed = new ArrayList<>();
+    private PlaybackState playback;
+    private long duration;
+
+    private void follow(List<MediaController> all) {
+        for (MediaController c : observed) c.unregisterCallback(changes);
+        observed.clear();
+        if (all != null) observed.addAll(all);
+        for (MediaController c : observed) c.registerCallback(changes, handler);
+        music();
+    }
+
+    private void music() {
+        MediaController selected = null;
+        PlaybackState now = null;
+        for (MediaController c : observed) {
+            PlaybackState p = c.getPlaybackState();
+            if (p == null) continue;
+            if (p.getState() == PlaybackState.STATE_PLAYING ||
+                    p.getState() == PlaybackState.STATE_BUFFERING) {
+                selected = c;
+                now = p;
+                break;
+            }
+            if (p.getState() == PlaybackState.STATE_PAUSED && c.getMetadata() != null &&
+                    (now == null || p.getLastPositionUpdateTime() > now.getLastPositionUpdateTime())) {
+                selected = c;
+                now = p;
+            }
+        }
+        int previous = state.action(state.col);
+        player = selected;
+        playback = now;
+        state.track = null;
+        state.controls = 0;
+        cover = null;
+        duration = 0;
+        if (player != null) {
+            MediaMetadata data = player.getMetadata();
+            state.source = label(player.getPackageName());
+            android.media.MediaDescription description = data == null ? null : data.getDescription();
+            CharSequence title = description == null ? null : description.getTitle();
+            CharSequence artist = description == null ? null : description.getSubtitle();
+            state.track = android.text.TextUtils.isEmpty(title) ? state.source : title.toString();
+            state.artist = artist == null ? "" : artist.toString();
+            if (state.track.equals(state.source)) state.source = "";
+            if (description != null && description.getIconBitmap() != null)
+                cover = thumbnail(description.getIconBitmap());
+            if (data != null) duration = data.getLong(MediaMetadata.METADATA_KEY_DURATION);
+            state.playing = now.getState() != PlaybackState.STATE_PAUSED;
+            long actions = now.getActions();
+            if ((actions & PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0) state.controls |= 1;
+            long toggle = state.playing ? PlaybackState.ACTION_PAUSE : PlaybackState.ACTION_PLAY;
+            if ((actions & (toggle | PlaybackState.ACTION_PLAY_PAUSE)) != 0) state.controls |= 2;
+            if ((actions & PlaybackState.ACTION_SKIP_TO_NEXT) != 0) state.controls |= 4;
+        }
+        if (state.row == 3) {
+            if (state.controls == 0) {
+                state.row = 1;
+                state.col = state.lastApp;
+            } else {
+                state.col = 0;
+                if ((state.controls & previous) != 0)
+                    state.col = Integer.bitCount(state.controls & (previous - 1));
+            }
+        }
+        handler.removeCallbacks(progressTick);
+        progressTick.run();
+    }
+
+    private final Runnable progressTick = new Runnable() {
+        @Override public void run() {
+            state.progress = -1;
+            if (duration > 0 && playback != null && playback.getPosition() >= 0) {
+                double position = playback.getPosition();
+                long updated = playback.getLastPositionUpdateTime();
+                if (playback.getState() == PlaybackState.STATE_PLAYING && updated > 0) {
+                    position += Math.max(0L, SystemClock.elapsedRealtime() - updated) * playback.getPlaybackSpeed();
+                    handler.postDelayed(this, 1000);
+                }
+                state.progress = (float) Math.max(0, Math.min(1, position / duration));
+            }
+            screen.invalidate();
+        }
+    };
+
+    /** La carátula en gris, redondeada y al tamaño con que se ve, para no guardar la original. */
+    private Bitmap thumbnail(Bitmap art) {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        int side = Math.max(1, Math.round(72 * Math.min(m.widthPixels / (float) Ui.WIDTH,
+                m.heightPixels / (float) Ui.HEIGHT)));
+        Bitmap out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        ColorMatrix grey = new ColorMatrix();
+        grey.setSaturation(0);
+        paint.setColorFilter(new ColorMatrixColorFilter(grey));
+        // Con la carátula como "tinta" de un rectángulo redondeado, los bordes quedan suaves.
+        BitmapShader ink = new BitmapShader(art, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        Matrix fit = new Matrix();
+        float scale = side / (float) Math.min(art.getWidth(), art.getHeight());
+        fit.setScale(scale, scale);
+        fit.postTranslate((side - art.getWidth() * scale) / 2, (side - art.getHeight() * scale) / 2);
+        ink.setLocalMatrix(fit);
+        paint.setShader(ink);
+        // El mismo radio del recuadro donde va: 14 de 72.
+        float radius = side * 14f / 72;
+        new Canvas(out).drawRoundRect(new RectF(0, 0, side, side), radius, radius, paint);
+        return out;
+    }
+
+    // La portada se integra en la tarjeta y conserva el color de la fuente.
+    private Bitmap posterBitmap(Bitmap art, float width, float height) {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        float k = Math.min(m.widthPixels / (float) Ui.WIDTH, m.heightPixels / (float) Ui.HEIGHT);
+        int w = Math.max(1,Math.round(width*k)), h = Math.max(1,Math.round(height*k));
+        Bitmap bitmap = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        BitmapShader photo = new BitmapShader(art,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);
+        float scale = Math.max(w/(float)art.getWidth(),h/(float)art.getHeight());
+        Matrix matrix = new Matrix();
+        matrix.setScale(scale,scale);
+        matrix.postTranslate((w-art.getWidth()*scale)/2,(h-art.getHeight()*scale)*.35f);
+        photo.setLocalMatrix(matrix);
+        paint.setShader(photo);
+        canvas.drawRoundRect(new RectF(0,0,w,h),22*k,22*k,paint);
+        paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_OVER));
+        paint.setShader(new LinearGradient(0,h*.38f,0,h,0x000B0B0C,0xEF0B0B0C,Shader.TileMode.CLAMP));
+        canvas.drawRoundRect(new RectF(0,0,w,h),22*k,22*k,paint);
+        return bitmap;
+    }
+
+    private final MediaController.Callback changes = new MediaController.Callback() {
+        @Override public void onMetadataChanged(MediaMetadata m) {
+            music();
+        }
+
+        @Override public void onPlaybackStateChanged(PlaybackState s) {
+            music();
+        }
+
+        @Override public void onSessionDestroyed() {
+            follow(null);
+        }
+    };
+
+    private final MediaSessionManager.OnActiveSessionsChangedListener sessions =
+            new MediaSessionManager.OnActiveSessionsChangedListener() {
+                @Override public void onActiveSessionsChanged(List<MediaController> all) {
+                    follow(all);
+                }
+            };
+
+    /** Solo mientras esta pantalla está a la vista. */
+    private void watchMusic() {
+        MediaSessionManager manager = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+        ComponentName listener = new ComponentName(this, Media.class);
+        try {
+            manager.addOnActiveSessionsChangedListener(sessions, listener, handler);
+            state.mediaAccess = true;
+            follow(manager.getActiveSessions(listener));
+        } catch (SecurityException e) {
+            state.mediaAccess = false;
+            follow(null);
+        }
+    }
+
+    private void unwatchMusic() {
+        ((MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE)).removeOnActiveSessionsChangedListener(sessions);
+        follow(null);
+    }
+
+    private volatile int weatherGeneration;
+    private void network() {
+        if (System.currentTimeMillis() - lastWeather <= 1800000) return;
+        final String city = prefs().getString("city", "");
+        final String lat = prefs().getString("city_lat", ""), lon = prefs().getString("city_lon", "");
+        if (city.isEmpty() && lat.isEmpty()) return;
+        lastWeather = System.currentTimeMillis();
+        final int request = weatherGeneration;
+        new Thread() {
+            @Override public void run() {
+                JSONObject result = null;
+                String name = prefs().getString("location", "");
+                try {
+                    String at = lat, to = lon;
+                    if (city.length() > 0) {
+                        // Una sola vez: convierte el nombre de la ciudad en coordenadas y las guarda.
+                        JSONObject found = find(city);
+                        name = found.getString("name");
+                        at = found.getString("latitude");
+                        to = found.getString("longitude");
+                        // Si mientras tanto cambiaron la ciudad, estas coordenadas ya no sirven.
+                        if (!city.equals(prefs().getString("city", ""))) return;
+                        prefs().edit().putString("location", name).putString("city_lat", at).putString("city_lon", to).remove("city").apply();
+                    }
+                    result = get("https://api.open-meteo.com/v1/forecast?latitude="
+                            + Float.parseFloat(at) + "&longitude=" + Float.parseFloat(to)
+                            + "&current=temperature_2m,weather_code,is_day").getJSONObject("current");
+                } catch (Exception ignored) {}
+                final JSONObject w = result;
+                final String resolved = name;
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        if (request != weatherGeneration) return;
+                        if (w != null && !Double.isNaN(w.optDouble("temperature_2m"))) {
+                            state.city = resolved.toUpperCase(Locale.ROOT);
+                            state.weather = Math.round(w.optDouble("temperature_2m")) + "°C";
+                            state.weatherCode = w.optInt("weather_code");
+                            state.daylight = w.optInt("is_day") == 1;
+                            lastWeather = System.currentTimeMillis();
+                        } else {
+                            lastWeather = System.currentTimeMillis() - 1500000;
+                        }
+                        screen.invalidate();
+                    }
+                });
+            }
+        }.start();
+    }
+
+    /** "Medellin" o "Cartagena, CO" (con código de país, si hay varias ciudades con ese nombre). */
+    private static JSONObject find(String city) throws Exception {
+        String[] parts = city.split(",");
+        String url = "https://geocoding-api.open-meteo.com/v1/search?count=1&name="
+                + URLEncoder.encode(parts[0].trim(), "UTF-8");
+        if (parts.length > 1 && parts[1].trim().length() == 2)
+            url += "&countryCode=" + URLEncoder.encode(parts[1].trim().toUpperCase(Locale.ROOT), "UTF-8");
+        return get(url).getJSONArray("results").getJSONObject(0);
+    }
+
+    private static JSONObject get(String url) throws Exception {
+        HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
+        h.setConnectTimeout(4000);
+        h.setReadTimeout(4000);
+        BufferedReader r = new BufferedReader(new InputStreamReader(h.getInputStream(), "UTF-8"));
+        StringBuilder body = new StringBuilder();
+        for (String line; (line = r.readLine()) != null; ) body.append(line);
+        r.close();
+        return new JSONObject(body.toString());
+    }
+
+    private void start(Intent i) {
+        if (i == null) { notice("Aplicación no disponible"); return; }
+        try {
+            startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Exception ignored) { notice("No se pudo abrir"); }
+    }
+
+    private void quickSettings() {
+        // Google TV displays its dashboard in place of the notification shade.
+        try {
+            Object bar = getSystemService("statusbar");
+            bar.getClass().getMethod("expandNotificationsPanel").invoke(bar);
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            start(new Intent(Settings.ACTION_SETTINGS));
+        }
+    }
+
+    private void press() {
+        if (state.moving) {
+            drop();
+        } else if (state.row == 0) {
+            int button = state.col + (state.timer == null ? 1 : 0);
+            if (button == 0) nextTimer();
+            else if (button == 1) {
+                String current = prefs().getString("theme", "auto");
+                String mode = "auto".equals(current) ? "claro" : "claro".equals(current) ? "oscuro" : "auto";
+                prefs().edit().putString("theme", mode).apply();
+                theme();
+            } else if (button == 2) handler.post(this::options);
+            else if (button == 3) quickSettings();
+            screen.invalidate();
+        } else if (state.row == 2) {
+            if (state.col < inputIds.size()) openInput(inputIds.get(state.col));
+        } else if (state.row == 1) {
+            if (state.col == state.apps.size()) openLibrary();
+            else start(launchIntent(state.apps.get(state.col)));
+        } else if (state.row == 4) {
+            openProgram();
+        } else if (player == null || state.track == null) {
+            return;
+        } else if (state.action(state.col) == 1) {
+            player.getTransportControls().skipToPrevious();
+        } else if (state.action(state.col) == 4) {
+            player.getTransportControls().skipToNext();
+        } else if (state.playing) {
+            player.getTransportControls().pause();
+        } else {
+            player.getTransportControls().play();
+        }
+    }
+
+    private void logFocus() {
+        android.util.Log.i("PuntoTV", state.library ? "library " + state.index
+                : "home " + state.row + " " + state.col);
+    }
+
+    private void openLibrary() {
+        state.library = true;
+        logFocus();
+        screen.invalidate();
+    }
+
+    private void options() {
+        int dp = (int)(getResources().getDisplayMetrics().density + .5f);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(22*dp, 8*dp, 22*dp, 16*dp);
+
+        LinearLayout home = optionSection(content, "INICIO");
+        optionRow(home, "Apps favoritas", "Elige qué apps aparecen en Inicio", "", this::chooseApps);
+        optionRow(home, "Recomendaciones", "Fuentes y fila Para ti",
+                prefs().getBoolean("suggestions", true) ? "ACTIVAS" : "OCULTAS", this::chooseSuggestions);
+
+        LinearLayout look = optionSection(content, "APARIENCIA");
+        String iconMode = prefs().getString("icons", "lisos");
+        String iconLabel = "puntos".equals(iconMode) ? "PUNTOS" : "originales".equals(iconMode) ? "ORIGINALES" : "LISOS";
+        optionRow(look, "Iconos", "Estilo de los iconos de las apps", iconLabel, this::chooseIcons);
+
+        LinearLayout info = optionSection(content, "INFORMACIÓN");
+        String city = prefs().getString("city", prefs().getString("location", ""));
+        optionRow(info, "Tiempo", city.isEmpty() ? "Añade una ciudad para mostrar el tiempo" : "Ciudad del tiempo", city,
+                () -> edit("location", "Ciudad para Open-Meteo (vacía para desactivar)"));
+        int connected = state.accessories.size();
+        optionRow(info, "Bluetooth", "Accesorios conectados y batería",
+                connected == 0 ? "NINGUNO" : connected + (connected == 1 ? " CONECTADO" : " CONECTADOS"), this::accessories);
+
+        Set<String> hidden = prefs().getStringSet("hidden", Collections.emptySet());
+        if (!hidden.isEmpty()) {
+            LinearLayout apps = optionSection(content, "APPS");
+            optionRow(apps, "Apps ocultas", "Volver a mostrarlas en la biblioteca", "" + hidden.size(), () -> {
+                prefs().edit().remove("hidden").apply();
+                loadApps();
+                screen.invalidate();
+            });
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(content);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setPadding(0, 0, 0, 14*dp);
+        GradientDrawable surface = new GradientDrawable();
+        surface.setColor(state.light ? 0xFFF1F1EE : 0xFF151517);
+        surface.setCornerRadius(20*dp);
+        shell.setBackground(surface);
+        TextView title = new TextView(this);
+        title.setText("Opciones");
+        title.setTextSize(25);
+        title.setTypeface(screen.fonts[G.DOT_BOLD]);
+        title.setTextColor(state.light ? 0xFF141416 : 0xFFF4F4F4);
+        title.setPadding(26*dp, 20*dp, 26*dp, 8*dp);
+        shell.addView(title, new LinearLayout.LayoutParams(-1, -2));
+        int scrollHeight = (hidden.isEmpty() ? 460 : 530) * dp;
+        shell.addView(scroll, new LinearLayout.LayoutParams(-1, Math.min(scrollHeight,
+                (int)(getResources().getDisplayMetrics().heightPixels * .76f))));
+        AlertDialog dialog = new AlertDialog.Builder(this, dialogTheme()).setView(shell).create();
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
+            int width = Math.min((int)(getResources().getDisplayMetrics().widthPixels * .74f), 720*dp);
+            dialog.getWindow().setLayout(width, -2);
+        }
+    }
+
+    private LinearLayout optionSection(LinearLayout parent, String title) {
+        TextView heading = new TextView(this);
+        heading.setText(title);
+        heading.setTextSize(11);
+        heading.setTypeface(screen.fonts[G.DOT_BOLD]);
+        heading.setLetterSpacing(.12f);
+        heading.setTextColor(state.light ? 0xFF77777B : 0xFF8F8F94);
+        heading.setPadding(5, 9, 5, 4);
+        parent.addView(heading, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable panel = new GradientDrawable();
+        panel.setColor(state.light ? 0xFFFFFFFF : 0xFF1E1E21);
+        panel.setCornerRadius(12 * getResources().getDisplayMetrics().density);
+        rows.setBackground(panel);
+        LinearLayout.LayoutParams rowsParams = new LinearLayout.LayoutParams(-1, -2);
+        rowsParams.bottomMargin = 12 * (int)(getResources().getDisplayMetrics().density + .5f);
+        parent.addView(rows, rowsParams);
+        return rows;
+    }
+
+    private void optionRow(LinearLayout parent, String title, String detail, String value, Runnable action) {
+        int dp = (int)(getResources().getDisplayMetrics().density + .5f);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(16*dp, 5*dp, 14*dp, 5*dp);
+        row.setMinimumHeight(52*dp);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setFocusable(true);
+        row.setClickable(true);
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(android.graphics.Color.TRANSPARENT);
+        normal.setCornerRadius(9*dp);
+        GradientDrawable focused = new GradientDrawable();
+        focused.setColor(state.light ? 0xFFE9E9E5 : 0xFF303034);
+        focused.setCornerRadius(9*dp);
+        android.graphics.drawable.StateListDrawable bg = new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_focused}, focused);
+        bg.addState(new int[]{}, normal);
+        row.setBackground(bg);
+
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(title);
+        name.setTextSize(16);
+        name.setTextColor(state.light ? 0xFF171719 : 0xFFF2F2F2);
+        TextView description = new TextView(this);
+        description.setText(detail);
+        description.setTextSize(12);
+        description.setTextColor(state.light ? 0xFF747478 : 0xFFAAAAAE);
+        labels.addView(name);
+        labels.addView(description);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!value.isEmpty()) {
+            TextView stateText = new TextView(this);
+            stateText.setText(value);
+            stateText.setTextSize(11);
+            stateText.setLetterSpacing(.04f);
+            stateText.setTextColor(state.light ? 0xFF66666B : 0xFFB8B8BC);
+            row.addView(stateText, new LinearLayout.LayoutParams(-2, -2));
+        }
+        TextView arrow = new TextView(this);
+        arrow.setText("›");
+        arrow.setTextSize(23);
+        arrow.setTextColor(state.light ? 0xFF77777B : 0xFF99999D);
+        arrow.setPadding(10*dp, 0, 0, 0);
+        row.addView(arrow, new LinearLayout.LayoutParams(-2, -2));
+        row.setOnClickListener(v -> action.run());
+        parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void chooseIcons() {
+        String[] modes = {"lisos", "puntos", "originales"};
+        String current = prefs().getString("icons", "lisos");
+        int selected = java.util.Arrays.asList(modes).indexOf(current);
+        new AlertDialog.Builder(this, dialogTheme()).setTitle("Iconos")
+                .setSingleChoiceItems(new String[]{"Lisos", "Puntos", "Originales"}, selected, (dialog, i) -> {
+                    dialog.dismiss();
+                    if (i == selected) return;
+                    prefs().edit().putString("icons", modes[i]).apply();
+                    generation++;
+                    icons.clear();
+                    pending.clear();
+                    screen.invalidate();
+                }).show();
+    }
+
+    private Bitmap originalIcon(String pkg) throws Exception {
+        Drawable d = icon(getPackageManager().getApplicationInfo(pkg, 0));
+        Bitmap image = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
+        d.setBounds(0, 0, 256, 256);
+        d.draw(new Canvas(image));
+        // Estos logos llegan casi al borde. Prolonga el fondo hasta las esquinas.
+        int inset;
+        switch (pkg) {
+            case "com.stremio.one": inset = 24; break;
+            case "com.android.vending": inset = 28; break;
+            case "com.android.tv.settings": inset = 20; break;
+            default: return image;
+        }
+        Bitmap result = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(result);
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        if ("com.stremio.one".equals(pkg)) {
+            paint.setShader(new LinearGradient(0, 0, 256, 0, image.getPixel(4, 128),
+                    image.getPixel(251, 128), Shader.TileMode.CLAMP));
+            canvas.drawPaint(paint);
+            paint.setShader(null);
+        }
+        canvas.drawBitmap(image, null, new Rect(inset, inset, 256 - inset, 256 - inset), paint);
+        return result;
+    }
+
+    private void edit(String key, String title) {
+        EditText text = new EditText(new ContextThemeWrapper(this, dialogTheme()));
+        text.setSingleLine(true);
+        text.setFilters(new InputFilter[]{new InputFilter.LengthFilter(32)});
+        text.setText(prefs().getString(key,""));
+        new AlertDialog.Builder(this, dialogTheme()).setTitle(title).setView(text)
+                .setNegativeButton("Cancelar", null).setPositiveButton("Guardar", (dialog,i) -> {
+                    String value = text.getText().toString().trim();
+                    SharedPreferences.Editor change = prefs().edit().putString(key, value);
+                    if (key.equals("location")) {
+                        weatherGeneration++;
+                        state.weather = "";
+                        lastWeather = 0;
+                        change.putString("city", value).remove("city_lat").remove("city_lon");
+                    }
+                    change.apply();
+                    refresh();
+                }).show();
+    }
+
+    private void libraryPress(boolean held) {
+        if (state.catalog.isEmpty()) return;
+        String pkg = state.catalog.get(state.index);
+        if (!held) { start(launchIntent(pkg)); return; }
+        boolean pinned = state.apps.contains(pkg);
+        String[] choices = {pinned ? "Quitar de favoritos" : "Añadir a favoritos", "Ocultar en Punto TV", "Información"};
+        new AlertDialog.Builder(this, dialogTheme()).setTitle(names.get(pkg)).setItems(choices, (dialog,i) -> {
+            if (i == 2) {
+                start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + pkg)));
+                return;
+            }
+            List<String> next = new ArrayList<>(state.apps);
+            if (i == 1) {
+                Set<String> hidden = new HashSet<>(prefs().getStringSet("hidden", Collections.emptySet()));
+                hidden.add(pkg);
+                prefs().edit().putStringSet("hidden", hidden).apply();
+                next.remove(pkg);
+            } else if (pinned) next.remove(pkg);
+            else if (next.size() < Ui.MAX_APPS) next.add(pkg);
+            else { notice("Quita primero un favorito (máximo 8)"); return; }
+            saveOrder(next);
+            loadApps();
+            screen.invalidate();
+        }).show();
+    }
+
+    /** Marcar y desmarcar apps; el orden es el orden en que se marcan. */
+    private void chooseApps() {
+        final List<String> all = new ArrayList<>(state.catalog);
+        final List<String> picked = new ArrayList<String>(state.apps);
+        CharSequence[] names = new CharSequence[all.size()];
+        boolean[] checked = new boolean[all.size()];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = this.names.get(all.get(i));
+            checked[i] = picked.contains(all.get(i));
+        }
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("Apps en la pantalla (máximo " + Ui.MAX_APPS + ")")
+                .setMultiChoiceItems(names, checked, new DialogInterface.OnMultiChoiceClickListener() {
+                    @Override public void onClick(DialogInterface d, int which, boolean on) {
+                        if (on && picked.size() >= Ui.MAX_APPS) {
+                            ((AlertDialog)d).getListView().setItemChecked(which, false);
+                            notice("Máximo 8 favoritos");
+                        } else if (on) picked.add(all.get(which));
+                        else picked.remove(all.get(which));
+                    }
+                })
+                .setPositiveButton("Guardar", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        saveOrder(picked);
+                        loadApps();
+                        screen.invalidate();
+                    }
+                })
+                .show();
+    }
+
+    @Override public void onBackPressed() {
+        if (state.moving) drop();
+        else if (state.library) { state.library = false; logFocus(); screen.invalidate(); }
+        else finish();
+    }
+
+    private static Bitmap bitmap(Mono m) {
+        return Bitmap.createBitmap(m.pixels, m.width, m.height, Bitmap.Config.ARGB_8888);
+    }
+
+    /**
+     * La figura de una app, guardada en disco para calcularla una sola vez. Se vuelve a calcular si se
+     * actualiza la app, Punto TV o el dibujo propio.
+     */
+    private Mono mono(String pkg) {
+        File dir = new File(getCacheDir(), "figuras");
+        File saved = new File(dir, pkg + "@" + stamp(pkg) + ".png");
+        Bitmap b = saved.isFile() ? BitmapFactory.decodeFile(saved.getPath()) : null;
+        if (b != null) {
+            int[] px = new int[b.getWidth() * b.getHeight()];
+            b.getPixels(px, 0, b.getWidth(), 0, 0, b.getWidth(), b.getHeight());
+            return Mono.of(px, b.getWidth(), b.getHeight());
+        }
+        Mono m = custom(pkg);
+        if (m == null) m = shape(pkg);
+        if (m == null) return null;
+        dir.mkdirs();
+        File[] old = dir.listFiles();
+        if (old != null) for (File f : old)
+            if (f.getName().startsWith(pkg + "@")) f.delete();
+        // Se escribe aparte y se renombra, para no dejar un archivo a medias.
+        File half = new File(dir, pkg + "@.tmp");
+        try {
+            FileOutputStream out = new FileOutputStream(half);
+            try {
+                bitmap(m).compress(Bitmap.CompressFormat.PNG, 100, out);
+            } finally {
+                out.close();
+            }
+            half.renameTo(saved);
+        } catch (Exception ignored) {}
+        return m;
+    }
+
+    /** Cambia cuando hay que volver a calcular la figura. */
+    private String stamp(String pkg) {
+        PackageManager pm = getPackageManager();
+        long app = 0, own = 0;
+        try {
+            app = pm.getPackageInfo(pkg, 0).lastUpdateTime;
+            own = pm.getPackageInfo(getPackageName(), 0).lastUpdateTime;
+        } catch (Exception ignored) {}
+        File dir = getExternalFilesDir("icons");
+        return app + "-" + own + "-" + (dir == null ? 0 : new File(dir, pkg + ".png").lastModified());
+    }
+
+    /** Dibujo propio: Android/data/com.aaronsr.punto/files/icons/<paquete>.png */
+    private Mono custom(String pkg) {
+        File dir = getExternalFilesDir("icons");
+        if (dir == null) return null;
+        File file = new File(dir, pkg + ".png");
+        if (!file.isFile()) return null;
+        Bitmap image = BitmapFactory.decodeFile(file.getPath());
+        if (image == null) return null;
+        float k = Math.min(1f, 512f / Math.max(image.getWidth(), image.getHeight()));
+        int w = Math.max(16, Math.round(image.getWidth() * k)), h = Math.max(16, Math.round(image.getHeight() * k));
+        int[] px = new int[w * h];
+        Bitmap.createScaledBitmap(image, w, h, true).getPixels(px, 0, w, 0, 0, w, h);
+        return Mono.from(px, w, h, false);
+    }
+
+    private Mono shape(String pkg) {
+        try {
+            Drawable d = icon(getPackageManager().getApplicationInfo(pkg, 0));
+            int n = 384;
+            Bitmap full = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+            d.setBounds(0, 0, n, n);
+            d.draw(new Canvas(full));
+            int[] px = new int[n * n];
+            full.getPixels(px, 0, n, 0, 0, n, n);
+            return Mono.from(px, n, n);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** El icono en su mayor resolución, no en la que corresponde a la densidad del TV. */
+    @SuppressWarnings("deprecation")
+    private Drawable icon(ApplicationInfo app) throws Exception {
+        Drawable d = null;
+        if (app.icon != 0) try {
+            d = getPackageManager().getResourcesForApplication(app)
+                    .getDrawableForDensity(app.icon, DisplayMetrics.DENSITY_XXXHIGH);
+        } catch (Exception ignored) {}
+        if (d == null) d = getPackageManager().getApplicationIcon(app);
+        d.setFilterBitmap(true);
+        return d;
+    }
+
+    private final class Screen extends View implements G {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Typeface[] fonts;
+        private Canvas canvas;
+        private boolean okDown;
+
+        Screen(Context c) {
+            super(c);
+            setFocusable(true);
+            fonts = new Typeface[] {Typeface.create("sans-serif", Typeface.NORMAL),
+                    Typeface.createFromAsset(c.getAssets(), "doto900.ttf"),
+                    Typeface.createFromAsset(c.getAssets(), "doto700.ttf")};
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            canvas = c;
+            c.drawColor(Ui.theme(state.light));
+            float s = Math.min(getWidth() / (float) Ui.WIDTH, getHeight() / (float) Ui.HEIGHT);
+            c.save();
+            c.translate((getWidth() - Ui.WIDTH*s)/2, (getHeight() - Ui.HEIGHT*s)/2);
+            c.scale(s, s);
+            state.originalIcons = "originales".equals(prefs().getString("icons", "lisos"));
+            Ui.draw(this, state);
+            c.restore();
+        }
+
+        @Override public boolean onKeyDown(int code, KeyEvent e) {
+            if (state.moving) {
+                int step = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
+                int to = state.col + step;
+                if (step != 0 && to >= 0 && to < state.apps.size()) {
+                    Collections.swap(state.apps, state.col, to);
+                    Collections.swap(state.labels, state.col, to);
+                    state.col = to;
+                    invalidate();
+                }
+                if (step != 0) return true;
+                if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) drop();
+            }
+            int row = state.row, col = state.col;
+            if (code == KeyEvent.KEYCODE_BUTTON_Y) {
+                if (e.getRepeatCount() == 0) { drop(); openLibrary(); }
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_MENU && !state.library) {
+                if (e.getRepeatCount() == 0) { drop(); handler.post(MainActivity.this::options); }
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                if (e.getRepeatCount() == 0) okDown = true;
+                else if (okDown && !state.library && !state.moving && row == 1 && col < state.apps.size()
+                        && e.getEventTime() - e.getDownTime() >= 500) {
+                    // Mantener OK sobre una app: empieza a moverla.
+                    state.moving = true;
+                    okDown = false;
+                    invalidate();
+                }
+                return true;
+            }
+            int dx = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
+            int dy = code == KeyEvent.KEYCODE_DPAD_UP ? -1 : code == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : 0;
+            if (dx == 0 && dy == 0) return super.onKeyDown(code, e);
+            Navigation.move(state, dx, dy);
+            logFocus();
+            invalidate();
+            return true;
+        }
+
+        @Override public boolean onKeyUp(int code, KeyEvent e) {
+            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                // En una entrada, mantener OK y soltar abre el cuadro para ponerle nombre.
+                if (okDown && state.library) libraryPress(e.getEventTime() - e.getDownTime() >= 500);
+                else if (okDown && state.row == 2 && state.col < inputIds.size()
+                        && e.getEventTime() - e.getDownTime() >= 500) renameInput(state.col);
+                else if (okDown) press();
+                okDown = false;
+                return true;
+            }
+            return super.onKeyUp(code, e);
+        }
+
+        private RectF box(float x, float y, float w, float h) {
+            box.set(x, y, x + w, y + h);
+            return box;
+        }
+
+        private void fill(int color) {
+            paint.reset();
+            paint.setAntiAlias(true);
+            paint.setColor(color);
+        }
+
+        @Override public void rect(float x, float y, float w, float h, float r, int color) {
+            fill(color);
+            canvas.drawRoundRect(box(x, y, w, h), r, r, paint);
+        }
+
+        @Override public void stroke(float x, float y, float w, float h, float r, int color, float width, boolean dashed) {
+            fill(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(width);
+            if (dashed) paint.setPathEffect(new DashPathEffect(new float[] {5, 4}, 0));
+            if (!dashed) { canvas.drawRoundRect(box(x, y, w, h), r, r, paint); return; }
+            Path p = new Path();
+            p.addRoundRect(box(x, y, w, h), r, r, Path.Direction.CW);
+            canvas.drawPath(p, paint);
+        }
+
+        @Override public void circle(float cx, float cy, float r, int color) {
+            fill(color);
+            canvas.drawCircle(cx, cy, r, paint);
+        }
+
+        private android.graphics.BitmapShader dots;
+        private int dotColor;
+
+        @Override public void grid(float x0, float y0, float step, float r, int color) {
+            // Ui uses one fixed 34px tile in both themes.
+            if (dots == null || dotColor != color) {
+                Bitmap tile = Bitmap.createBitmap((int) step, (int) step, Bitmap.Config.ARGB_8888);
+                fill(color);
+                new Canvas(tile).drawCircle(x0, y0, r, paint);
+                android.graphics.Shader.TileMode repeat = android.graphics.Shader.TileMode.REPEAT;
+                dots = new android.graphics.BitmapShader(tile, repeat, repeat);
+                dotColor = color;
+            }
+            fill(0xffffffff);
+            paint.setShader(dots);
+            canvas.drawRect(0, 0, Ui.WIDTH, Ui.HEIGHT, paint);
+        }
+
+        @Override public void line(float x1, float y1, float x2, float y2, int color, float width) {
+            fill(color);
+            paint.setStrokeWidth(width);
+            canvas.drawLine(x1, y1, x2, y2, paint);
+        }
+
+        @Override public void text(String s, float x, float y, float size, int font, int color) {
+            fill(color);
+            paint.setTextSize(size);
+            paint.setTypeface(fonts[font]);
+            canvas.drawText(s, x, y, paint);
+        }
+
+        @Override public float measure(String s, float size, int font) {
+            paint.setTextSize(size);
+            paint.setTypeface(fonts[font]);
+            return paint.measureText(s);
+        }
+
+        @Override public boolean poster(Ui.Program item, float x, float y, float width, float height) {
+            return poster(item, x, y, width, height, true);
+        }
+
+        @Override public boolean poster(Ui.Program item, float x, float y, float width, float height, boolean selected) {
+            if (item.image.isEmpty()) return false;
+            String key = item.pkg + "|" + item.image;
+            Bitmap bitmap = images.get(key);
+            if (bitmap == null) {
+                if (requested.add(key)) {
+                    int version = suggestionGeneration;
+                    posters.execute(() -> {
+                        Bitmap raw = Suggestions.artwork(MainActivity.this, item);
+                        Bitmap image = raw == null ? null : posterBitmap(raw, width, height);
+                        handler.post(() -> {
+                            if (version != suggestionGeneration || image == null) return;
+                            images.put(key,image);
+                            requested.remove(key);
+                            invalidate();
+                        });
+                    });
+                }
+                return false;
+            }
+            fill(0xFFFFFFFF);
+            paint.setFilterBitmap(true);
+            if (!selected) {
+                ColorMatrix matrix = new ColorMatrix();
+                matrix.setSaturation(0.18f);
+                paint.setColorFilter(new ColorMatrixColorFilter(matrix));
+            }
+            canvas.drawBitmap(bitmap,null,box(x,y,width,height),paint);
+            paint.setColorFilter(null);
+            return true;
+        }
+
+        @Override public void cover(float x, float y, float size) {
+            if (cover == null) return;
+            fill(0xFFFFFFFF);
+            paint.setFilterBitmap(true);
+            canvas.drawBitmap(cover, null, box(x, y, size, size), paint);
+        }
+
+        @Override public void icon(String pkg, float x, float y, float size, int color) {
+            float screen = Math.min(getWidth() / (float) Ui.WIDTH, getHeight() / (float) Ui.HEIGHT);
+            if (!"puntos".equals(prefs().getString("icons", "lisos"))) {
+                smooth(pkg, x, y, size, color);
+                return;
+            }
+            // Cada punto ocupa un número entero de píxeles, para que todos salgan iguales.
+            Bitmap b = prepared(pkg, DOTS * Math.max(1, Math.round(size * screen / DOTS)));
+            if (b == null) { placeholder(pkg,x,y,size,color); return; }
+            fill(0xFFFFFFFF);
+            paint.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+            // Centrado y sin reescalar: un píxel del dibujo es un píxel de la pantalla.
+            float side = b.getWidth() / screen;
+            float left = Math.round((x + (size - side) / 2) * screen) / screen;
+            float top = Math.round((y + (size - side) / 2) * screen) / screen;
+            canvas.drawBitmap(b, null, box(left, top, side, side), paint);
+        }
+
+        /** Figura lisa de un solo color, el estilo por defecto. */
+        private void placeholder(String pkg, float x, float y, float size, int color) {
+            String title = names.get(pkg);
+            if (title == null || title.isEmpty()) return;
+            String first = title.substring(0, title.offsetByCodePoints(0, 1));
+            text(first, x + (size - measure(first, 36, G.SANS))/2, y + size/2 + 12, 36, G.SANS, color);
+        }
+
+        private void smooth(String pkg, float x, float y, float size, int color) {
+            boolean original = state.originalIcons;
+            Bitmap b = prepared(pkg, original ? -1 : 0);
+            if (b == null) { placeholder(pkg,x,y,size,color); return; }
+            if (original) {
+                fill(0xFFFFFFFF);
+                paint.setFilterBitmap(true);
+                Path mask = new Path();
+                float radius = 24;
+                mask.addRoundRect(box(x, y, size, size), radius, radius, Path.Direction.CW);
+                canvas.save();
+                canvas.clipPath(mask);
+                canvas.drawBitmap(b, null, box(x, y, size, size), paint);
+                canvas.restore();
+                return;
+            }
+            // Figuras anchas y cuadradas pesan parecido dentro de la tarjeta.
+            float side = size * 0.68f;
+            float k = (float) Math.min(Math.min(side * 1.2f / b.getWidth(), side / b.getHeight()),
+                    Math.sqrt(side * side * 0.72f / (b.getWidth() * b.getHeight())));
+            float w = b.getWidth() * k, h = b.getHeight() * k;
+            float left = x + (size - w) / 2, top = y + (size - h) / 2;
+            fill(0xFFFFFFFF);
+            paint.setFilterBitmap(true);
+            paint.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+            canvas.drawBitmap(b, null, box(left, top, w, h), paint);
+        }
+
+        /**
+         * El icono listo para dibujar; px mayor que 0 lo pide en matriz de puntos.
+         * Devuelve null mientras se prepara en segundo plano.
+         */
+        private Bitmap prepared(final String pkg, final int px) {
+            Bitmap b = icons.get(pkg);
+            if (b != null || icons.containsKey(pkg) || !pending.add(pkg)) return b;
+            final int asked = generation;
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    Bitmap made = null;
+                    try {
+                        Mono m = px < 0 ? null : mono(pkg);
+                        if (px < 0) made = originalIcon(pkg);
+                        else if (m != null && px > 0) made = matrix(m, px);
+                        else if (m != null) {
+                            made = bitmap(m);
+                            // Al reducirlo en pantalla, los niveles intermedios evitan los dientes de sierra.
+                            made.setHasMipMap(true);
+                        }
+                    } catch (Exception ignored) {}
+                    final Bitmap result = made;
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            if (asked != generation) return;
+                            pending.remove(pkg);
+                            icons.put(pkg, result);
+                            invalidate();
+                        }
+                    });
+                }
+            });
+            return null;
+        }
+
+        /** La figura de la app en 44 x 44 puntos. Se dibuja una sola vez por app. */
+        private Bitmap matrix(Mono m, int px) {
+            if (px < DOTS) return null;
+            boolean[] on = m.dots(DOTS);
+            Bitmap out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(out);
+            Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+            dot.setColor(0xFFFFFFFF);
+            float cell = px / (float) DOTS;
+            for (int i = 0; i < on.length; i++)
+                if (on[i]) c.drawCircle((i % DOTS + 0.5f) * cell, (i / DOTS + 0.5f) * cell, cell * 0.45f, dot);
+            return out;
+        }
+    }
+}
