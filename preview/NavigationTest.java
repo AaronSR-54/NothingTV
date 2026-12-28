@@ -39,7 +39,7 @@ public class NavigationTest {
                 assert s.row == 3;
                 Navigation.move(s, 0, -1);
             }
-            assert s.row == 0 && s.col == (s.timer == null ? 2 : 3);
+            assert s.row == 0 && s.col == 0;
             Navigation.move(s, 0, 1);
             assert s.row == 1 && s.col == apps;
             if (cards > 0) {
@@ -64,6 +64,28 @@ public class NavigationTest {
             }
             assert Navigation.libraryMove(idx, n, 1, 0) == Math.max(0, n-1);
         }
+        Ui.State mediaRows = new Ui.State();
+        mediaRows.resumed = Collections.nCopies(6, new Ui.Program());
+        mediaRows.programs = Collections.nCopies(8, new Ui.Program());
+        mediaRows.inputs = Collections.singletonList("HDMI");
+        Navigation.move(mediaRows, 0, 1);
+        assert mediaRows.row == Ui.State.CONTINUE && mediaRows.col == 0;
+        assert Ui.homeScrollTarget(mediaRows) == 0;
+        Navigation.move(mediaRows, 1, 0);
+        Navigation.move(mediaRows, 0, 1);
+        assert mediaRows.row == Ui.State.FOR_YOU && mediaRows.col == 0;
+        float recommendationScroll = Ui.homeScrollTarget(mediaRows);
+        assert recommendationScroll > 0;
+        Navigation.move(mediaRows, 0, 1);
+        assert mediaRows.row == 2;
+        assert Ui.homeScrollTarget(mediaRows) > recommendationScroll;
+        Navigation.move(mediaRows, 0, -1);
+        Navigation.move(mediaRows, 0, -1);
+        assert mediaRows.row == Ui.State.CONTINUE && mediaRows.col == 1;
+        assert Ui.homeScrollTarget(mediaRows) == 0;
+        mediaRows.programs = Collections.emptyList();
+        Navigation.move(mediaRows, 0, 1);
+        assert mediaRows.row == 2;
         List<String> apps = Arrays.asList("a","b");
         Order o = Order.decode(Order.encode(new Order(Order.dockKey(apps), apps, 2)));
         assert o.keys.equals(apps) && Order.docked(o, apps) == 2;

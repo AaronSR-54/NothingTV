@@ -26,18 +26,38 @@ public final class Ui {
     public static final class Program {
         public String pkg, app, title, detail, link, image;
         public float progress;
+        public long remainingMillis;
+        public boolean resume;
     }
 
     /** Datos que cambian. */
     public static final class State {
         public List<Program> programs = new ArrayList<>();
-        public int programIndex;
+        public List<Program> resumed = new ArrayList<>();
+        public int programIndex, resumeIndex;
+        static final int FOR_YOU = 4, CONTINUE = 5;
+
+        static boolean mediaRow(int row) { return row == FOR_YOU || row == CONTINUE; }
+        List<Program> media(int row) { return row == CONTINUE ? resumed : programs; }
+        int mediaIndex(int row) { return row == CONTINUE ? resumeIndex : programIndex; }
+        void setMediaIndex(int row, int index) {
+            if (row == CONTINUE) resumeIndex = index;
+            else programIndex = index;
+        }
+
+        boolean twoMediaRows() { return !resumed.isEmpty() && !programs.isEmpty(); }
         public String deviceName = "TV", time = "8:45", ampm = "PM", date = "JUEVES 17 DE DICIEMBRE", weather = "", city = "",
                 network = "Sin red";
         public List<String> apps = new ArrayList<String>(), labels = new ArrayList<String>();
-        /** fila 0: botones de arriba; 1: apps y Biblioteca; 2: entradas HDMI; 3: reproductor. */
+        /** fila 0: botones de arriba; 1: favoritos y añadir; 2: entradas HDMI; 3: reproductor. */
         public int row = 1, col = 0, lastApp, index;
         public boolean library, daylight;
+        /** -1 enfoca la cuadrícula; los demás valores indican la columna del encabezado. */
+        public int libraryTab = -1;
+        public float tabPosition = Float.NaN, tabFocus = Float.NaN;
+        public float pageReveal = 1, pageDirection, libraryReveal = 1, libraryDirection;
+        public float cardsReveal = 1, cardsDirection, weatherReveal = 1, playerReveal = 1;
+        public float focusReveal = 1, homeOffset;
         public int weatherCode;
         public List<String> catalog = new ArrayList<>(), titles = new ArrayList<>();
         /** "Auto", "Claro" u "Oscuro". */
@@ -48,9 +68,10 @@ public final class Ui {
         public String track, artist = "", source = "";
         public float progress = -1;
         public int controls = 7;
+        public static final int STOP_CONTROL = 8;
 
         public int action(int column) {
-            for (int bit = 1; bit <= 4; bit <<= 1)
+            for (int bit = 1; bit <= STOP_CONTROL; bit <<= 1)
                 if ((controls & bit) != 0 && column-- == 0) return bit;
             return 0;
         }
@@ -67,7 +88,7 @@ public final class Ui {
         /** Ya pasó la espera mínima: dibuja el skeleton animado. */
         public boolean suggestionsSkeleton;
         /** Se está consultando el clima; anima la matriz decorativa. */
-        public boolean weatherLoading;
+        public boolean weatherLoading, weatherConfigured;
         /** Algún póster visible se está descargando. */
         public boolean posterLoading;
         /** Algún icono visible se está preparando. */
@@ -79,7 +100,7 @@ public final class Ui {
     }
 
     public static int columns(State s, int row) {
-        return row == 4 ? s.programs.size() : row == 0 ? (s.timer == null ? 3 : 4) : row == 1 ? s.apps.size() + 1 : row == 2 ? s.inputs.size() : s.track == null ? 0 : Integer.bitCount(s.controls);
+        return State.mediaRow(row) ? s.media(row).size() : row == 0 ? (s.timer == null ? 5 : 6) : row == 1 ? s.apps.size() + 1 : row == 2 ? s.inputs.size() : s.track == null ? 0 : Integer.bitCount(s.controls);
     }
 
     public static void draw(G g, State s) {
@@ -87,30 +108,51 @@ public final class Ui {
         s.posterLoading = false;
         s.iconLoading = false;
         g.rect(0, 0, WIDTH, HEIGHT, 0, BG);
+        if (!s.library) g.ambientBackdrop(suggestionTop(s, s.row) - homeScrollTarget(s));
         g.grid(18, 16, 34, 1.6f, DOTS);
-        if (s.library) { library(g, s); return; }
         header(g, s);
-        if (s.weather.isEmpty()) decorativeMatrix(g, s);
-        else weather(g, s);
-        clock(g, s);
-        if (s.track != null) player(g, s);
-        apps(g, s);
-        suggestions(g, s);
-        inputs(g, s);
+        g.beginMotion(0, 84, WIDTH, HEIGHT, 22 * s.pageDirection * (1 - s.pageReveal),
+                0, .35f + .65f * s.pageReveal);
+        if (s.library) {
+            g.beginMotion(0, 84, WIDTH, HEIGHT, 18 * s.libraryDirection * (1 - s.libraryReveal),
+                    0, .55f + .45f * s.libraryReveal);
+            library(g, s);
+            g.endMotion();
+        } else {
+            g.beginHomeViewport(s.homeOffset);
+            g.beginMotion(800, 88, WIDTH, 350, 0, 8 * (1 - s.weatherReveal), s.weatherReveal);
+            if (!s.weather.isEmpty()) weather(g, s);
+            else if (!s.weatherConfigured && !s.weatherLoading) weatherSetup(g, s);
+            else decorativeMatrix(g, s);
+            g.endMotion();
+            clock(g, s);
+            if (s.track != null) {
+                g.beginMotion(60, 110, 798, 365, 0, 10 * (1 - s.playerReveal), s.playerReveal);
+                player(g, s);
+                g.endMotion();
+            }
+            apps(g, s);
+            suggestions(g, s, State.CONTINUE);
+            suggestions(g, s, State.FOR_YOU);
+            inputs(g, s);
+            g.endHomeViewport();
+        }
+        g.endMotion();
     }
 
     private static void header(G g, State s) {
 
         // Botones, de derecha a izquierda: ajustes, opciones, tema y apagado (si el TV lo permite).
         int first = s.timer == null ? 1 : 0;
-        int focused = s.row == 0 ? s.col + first : -1;
+        int column = s.library ? s.libraryTab : s.row == 0 ? s.col : -1;
+        int focused = column >= 2 ? column - 2 + first : -1;
         float x = WIDTH - 102;
         symbol(g, x + 17, 4, focused == 3);
         x = pill(g, "Opciones", x - 10, focused == 2);
         x -= 44;
         int selected = "Claro".equals(s.themeMode) ? 2 : "Oscuro".equals(s.themeMode) ? 3 : 1;
         symbol(g, x + 17, selected, focused == 1);
-        if (s.timer != null) x = pill(g, s.timer, x - 10, s.row == 0 && s.col == 0);
+        if (s.timer != null) x = pill(g, s.timer, x - 10, focused == 0);
         String status = fit(g, s.network, 16, G.SANS, 172);
         float right = x - 22 - g.measure(status, 16, G.SANS);
         g.text(status, right, 69, 16, G.SANS, GREY);
@@ -134,7 +176,30 @@ public final class Ui {
                     if (dots[r].charAt(c) == '#') g.circle(right+(c-4)*2.4f,63+(r-4)*2.4f,1.04f,FG);
             right -= 24;
         }
-        g.text(fit(g, s.deviceName, 19, G.DOT_BOLD, Math.max(50, Math.min(560, right-80))), 68, 70, 19, G.DOT_BOLD, GREY);
+        tabs(g, s);
+    }
+
+    private static void tabs(G g, State s) {
+        float x = 68, y = 44, height = 38;
+        int fontSize = 17;
+        String home = "Inicio";
+        String apps = "Aplicaciones";
+        float width = Math.max(g.measure(home, fontSize, G.SANS), g.measure(apps, fontSize, G.SANS)) + 32;
+        float position = Float.isNaN(s.tabPosition) ? (s.library ? 1 : 0) : s.tabPosition;
+        int column = s.library ? s.libraryTab : s.row == 0 ? s.col : -1;
+        boolean focused = column == 0 || column == 1;
+        int track = blend(BG, CARD, .7f);
+        float emphasis = Float.isNaN(s.tabFocus) ? (focused ? 1 : 0) : s.tabFocus;
+        int indicator = blend(track, FG, .15f + .85f * emphasis);
+        int activeInk = blend(FG, BG, emphasis);
+        g.rect(x, y, width * 2, height, 19, track);
+        g.rect(x + width * position + 3, 47, width - 6, 32, 16, indicator);
+        tab(g, home, x, width, fontSize, position < .5f ? activeInk : GREY);
+        tab(g, apps, x + width, width, fontSize, position >= .5f ? activeInk : GREY);
+    }
+
+    private static void tab(G g, String title, float x, float width, int fontSize, int ink) {
+        g.text(title, x + (width - g.measure(title, fontSize, G.SANS)) / 2, 69, fontSize, G.SANS, ink);
     }
 
     public static final class Accessory {
@@ -164,9 +229,12 @@ public final class Ui {
     };
 
     private static void symbol(G g, float x, int id, boolean focus) {
+        headerGlyph(g, x, SYMBOLS[id - 1], focus);
+    }
+
+    private static void headerGlyph(G g, float x, String[] pattern, boolean focus) {
         int ink = focus ? BG : FG, base = focus ? FG : CARD;
         g.circle(x, 63, 17, base);
-        String[] pattern = SYMBOLS[id - 1];
         for (int row = 0; row < pattern.length; row++)
             for (int col = 0; col < pattern[row].length(); col++)
                 if (pattern[row].charAt(col) == '#')
@@ -239,7 +307,18 @@ public final class Ui {
         else if ((c >= 71 && c <= 77) || c == 85 || c == 86) drops = SNOW;
         else if (c >= 51) drops = RAIN;
 
-        matrix(g, icon, drops, s.light);
+        int tint = drops == STORM ? 0xFF8270B2 : drops == SNOW ? 0xFF9BBACD
+                : drops == RAIN ? 0xFF5C83B0 : icon == SUN || icon == PARTLY ? 0xFFD58E53
+                : icon == MOON ? 0xFF777FB4 : GREY;
+        matrix(g, icon, drops, s.light, tint);
+    }
+
+    private static void weatherSetup(G g, State s) {
+        matrix(g, CLOUD, null, s.light, ART);
+        float x = 1084;
+        g.text("TIEMPO", x, 184 + WEATHER_DROP, 22, G.DOT_BOLD, GREY);
+        g.text("Añade una ciudad", x, 218 + WEATHER_DROP, 21, G.SANS, FG);
+        g.text("Opciones › Tiempo", x, 242 + WEATHER_DROP, 17, G.SANS, GREY);
     }
 
     /** Matriz decorativa; mientras se consulta el clima, una onda recorre los puntos. */
@@ -260,7 +339,7 @@ public final class Ui {
         }
     }
 
-    private static void matrix(G g, String[] icon, String[] drops, boolean light) {
+    private static void matrix(G g, String[] icon, String[] drops, boolean light, int tint) {
         int top = drops != null ? 0 : (11 - icon.length) / 2;
         for (int j = 0; j < 11; j++) {
             int row = j - top;
@@ -272,8 +351,11 @@ public final class Ui {
                 float d = (float)Math.hypot(i, j - 5);
                 float x = 18 + (82 + i) * (34f/3), y = HERO_CENTER + WEATHER_DROP + (j-5)*(34f/3);
                 if (pixel == '.') {
-                    float fade = Math.max(0, 1-d/7);
-                    if (fade > 0) g.circle(x,y,0.65f + 2.4f*fade,blend(BG,ART,fade*0.68f));
+                    float fade = Math.max(0, 1 - d / 8);
+                    if (fade > 0) {
+                        int ink = blend(ART, tint, light ? .40f : .52f);
+                        g.circle(x, y, .65f + 2.4f * fade, blend(BG, ink, fade * .78f));
+                    }
                 } else {
                     int ink = FG;
                     if (pixel == '#' && (icon == CLOUD || icon == PARTLY)) {
@@ -306,6 +388,13 @@ public final class Ui {
     }
 
     private static void clock(G g, State s) {
+        if (s.track == null) {
+            g.text(s.date, 68, 124, 22, G.DOT_BOLD, GREY);
+            g.text(s.time, 62, HERO_BASELINE, 176, G.DOT, FG);
+            g.text(s.ampm, 62 + g.measure(s.time, 176, G.DOT) + 16, 268, 40, G.DOT_BOLD, GREY);
+            return;
+        }
+        // Con una sesión de medios activa la hora se compacta para dejar sitio al reproductor.
         float x = 68;
         g.text(s.date, x, 124, 22, G.DOT_BOLD, GREY);
         x += g.measure(s.date, 22, G.DOT_BOLD) + 22;
@@ -318,7 +407,7 @@ public final class Ui {
 
     /** Selector de entrada, abajo a la izquierda. Los nombres largos se recortan. */
     private static void inputs(G g, State s) {
-        float x = 68;
+        float x = 68, y = inputTop(s);
         for (int i = 0; i < s.inputs.size(); i++) {
             String own = i < s.inputNames.size() ? s.inputNames.get(i) : "";
             // Con nombre propio van dos líneas: la entrada arriba y el nombre debajo.
@@ -328,10 +417,10 @@ public final class Ui {
             own = fit(g, own, 14, G.SANS, 78);
             float w = Math.min(146, Math.max(g.measure(name, size, G.SANS), g.measure(own, 14, G.SANS)) + 76);
             boolean f = s.row == 2 && s.col == i;
-            g.rect(x, INPUT_Y, w, 64, 22, f ? FG : CARD);
-            port(g, x + 18, INPUT_Y + 24, f ? BG : FG);
-            g.text(name, x + 58, two ? INPUT_Y + 28 : INPUT_Y + 39, size, G.SANS, f ? BG : FG);
-            if (two) g.text(own, x + 58, INPUT_Y + 50, 14, G.SANS, f ? BG : GREY);
+            g.rect(x, y, w, 64, 22, f ? FG : CARD);
+            port(g, x + 18, y + 24, f ? BG : FG);
+            g.text(name, x + 58, two ? y + 28 : y + 39, size, G.SANS, f ? BG : FG);
+            if (two) g.text(own, x + 58, y + 50, 14, G.SANS, f ? BG : GREY);
             x += w + 10;
         }
     }
@@ -353,30 +442,58 @@ public final class Ui {
             }
     }
 
-    private static void suggestions(G g, State s) {
-        if (s.programs.isEmpty()) {
-            if (!s.suggestionsSkeleton) return;
-            g.text("PARA TI", 68, suggestionHeading(s), 18, G.DOT_BOLD, GREY);
+    private static void suggestions(G g, State s, int row) {
+        List<Program> programs = s.media(row);
+        String heading = row == State.CONTINUE ? "CONTINUAR VIENDO" : "PARA TI";
+        float top = suggestionTop(s, row), headingY = top - 16;
+        float height = CARD_HEIGHT;
+        if (programs.isEmpty()) {
+            if (row != State.FOR_YOU || !s.suggestionsSkeleton || !s.resumed.isEmpty()) return;
+            g.text(heading, 68, headingY, 18, G.DOT_BOLD, GREY);
             skeleton(g, s);
             return;
         }
-        int first = s.programIndex / 5 * 5;
-        g.text("PARA TI", 68, suggestionHeading(s), 18, G.DOT_BOLD, GREY);
-        if (s.row == 4) {
-            String counter = (s.col+1) + " / " + s.programs.size();
-            g.text(counter, 1276-g.measure(counter,16,G.DOT_BOLD), suggestionHeading(s), 16, G.DOT_BOLD, GREY);
+        int first = s.mediaIndex(row) / 5 * 5;
+        g.text(heading, 68, headingY, 18, G.DOT_BOLD, GREY);
+        if (s.row == row && s.col >= 0 && s.col < programs.size()) {
+            String counter = (s.col + 1) + " / " + programs.size();
+            float counterX = 1276 - g.measure(counter, 16, G.DOT_BOLD);
+            float titleX = 68 + g.measure(heading, 18, G.DOT_BOLD) + 22;
+            Program item = programs.get(s.col);
+            String detail = item.remainingMillis > 0
+                    ? "Quedan " + (1 + (item.remainingMillis - 1) / 60000) + " min" : "";
+            float end = counterX - 24;
+            if (row == State.CONTINUE && item.progress > 0) {
+                int dots = 24;
+                int watched = Math.min(dots, Math.max(1, Math.round(dots * item.progress)));
+                float start = end - (dots - 1) * 5.3f;
+                for (int i = 0; i < dots; i++)
+                    g.circle(start + i * 5.3f, headingY - 5, i < watched ? 2 : 1.35f,
+                            i < watched ? 0xFFF33732 : DIM);
+                end = start - 18;
+            }
+            if (!detail.isEmpty()) {
+                end -= g.measure(detail, 16, G.SANS);
+                g.text(detail, end, headingY, 16, G.SANS, GREY);
+                end -= 24;
+            }
+            String title = fit(g, item.title, 18, G.SANS, end - titleX);
+            g.text(title, titleX, headingY, 18, G.SANS, FG);
+            g.text(counter, counterX, headingY, 16, G.DOT_BOLD, GREY);
         }
-        float top = suggestionTop(s);
-        for (int i = first; i < Math.min(first+5, s.programs.size()); i++) {
-            Program p = s.programs.get(i);
+        float reveal = s.row == row ? s.cardsReveal : 1;
+        g.beginMotion(50, top - 8, 1294, top + height + 8,
+                18 * s.cardsDirection * (1 - reveal), 8 * (1 - reveal), .35f + .65f * reveal);
+        for (int i = first; i < Math.min(first+5, programs.size()); i++) {
+            Program p = programs.get(i);
             float x = 68 + (i-first)*244;
-            boolean selected = s.row == 4 && s.col == i;
-            g.rect(x,top,232,CARD_HEIGHT,22,selected ? FOCUS : CARD);
-            boolean poster = g.poster(p,x,top,232,CARD_HEIGHT,selected);
+            boolean selected = s.row == row && s.col == i;
+            g.rect(x,top,232,height,22,selected ? FOCUS : CARD);
+            boolean poster = g.poster(p,x,top,232,height,selected);
             if (!poster) {
                 if (g.posterPending(p)) {
                     s.posterLoading = true;
-                    skeletonDots(g, s, x, top, 232, CARD_HEIGHT, selected ? FOCUS : CARD, i);
+                    skeletonDots(g, s, x, top, 232, height, selected ? FOCUS : CARD, i);
                 } else g.plainIcon(p.pkg,x+94,top+10,44,FG);
             }
             // La fuente se reconoce por su marca, como los iconos de la fila de Inicio.
@@ -385,26 +502,35 @@ public final class Ui {
             g.rect(badgeX,top+6,36,32,16,0x550B0B0C);
             g.rect(badgeX+2,top+8,32,28,14,0x660B0B0C);
             g.plainIcon(p.pkg,badgeX+6,top+10,24,0xFFF4F4F4);
-            if (selected) g.text(fit(g,p.title,16,G.SANS,204),x+14,top+CARD_HEIGHT-18,16,G.SANS,0xFFF4F4F4);
-            if (poster && p.progress > 0) {
-                for (int d=0; d<48; d++)
-                    g.circle(x+15+d*4.25f,top+CARD_HEIGHT-9,d<Math.round(48*p.progress)?2.1f:1.35f,
-                            d<Math.round(48*p.progress)?0xFFF33732:0xB3C9C9C6);
-            }
-            if (selected) g.stroke(x-3,top-3,238,CARD_HEIGHT+6,22,FG,2.5f,false);
+            if (selected) g.stroke(x-3,top-3,238,height+6,22,FG,1.8f + .7f * s.focusReveal,false);
         }
+        g.endMotion();
     }
 
     private static final float CARD_HEIGHT = 150;
 
-    /** Las filas se reparten en la altura disponible; sin entradas HDMI sobra más aire. */
-    private static float suggestionHeading(State s) { return s.inputs.isEmpty() ? 526 : 488; }
-    private static float suggestionTop(State s) { return s.inputs.isEmpty() ? 544 : 504; }
-    private static final float INPUT_Y = 670;
+    private static float suggestionTop(State s, int row) {
+        float first = s.inputs.isEmpty() ? 544 : 504;
+        return s.twoMediaRows() && row == State.FOR_YOU ? first + MEDIA_ROW_SPACING : first;
+    }
+
+    private static final float MEDIA_ROW_SPACING = 216;
+    private static final float SCROLL_PAST_HERO = 200;
+
+    private static float inputTop(State s) {
+        return s.twoMediaRows() ? 670 + MEDIA_ROW_SPACING : 670;
+    }
+
+    static float homeScrollTarget(State s) {
+        if (s.row == State.FOR_YOU && s.twoMediaRows())
+            return Math.max(SCROLL_PAST_HERO, suggestionTop(s, s.row) + CARD_HEIGHT + 22 - HEIGHT);
+        if (s.row == 2) return Math.max(0, inputTop(s) + 64 + 22 - HEIGHT);
+        return 0;
+    }
 
     /** Cinco tarjetas vacías con una ola de puntos mientras llegan las recomendaciones. */
     private static void skeleton(G g, State s) {
-        float top = suggestionTop(s);
+        float top = suggestionTop(s, State.FOR_YOU);
         for (int i = 0; i < 5; i++) {
             float x = 68 + i * 244;
             g.rect(x, top, 232, CARD_HEIGHT, 22, CARD);
@@ -431,39 +557,55 @@ public final class Ui {
 
     private static void apps(G g, State s) {
         // Se reparte la altura disponible: con entradas HDMI el bloque va más compacto.
-        boolean cards = !s.programs.isEmpty() || s.suggestionsLoading;
+        boolean cards = !s.programs.isEmpty() || !s.resumed.isEmpty() || s.suggestionsLoading;
         float top = cards ? (s.inputs.isEmpty() ? 338 : 308)
                 : (s.inputs.isEmpty() ? 372 : 360);
-        for (int i = 0; i <= s.apps.size(); i++) {
-            boolean library = i == s.apps.size();
-            String label = library ? "Biblioteca" : s.moving ? "‹ Mover ›" : s.labels.get(i);
-            appTile(g, s, library ? null : s.apps.get(i), label, 68 + i * 136f,
-                    top, s.row == 1 && s.col == i, i, 120);
+        float tile = 120;
+        for (int i = 0; i < s.apps.size(); i++) {
+            String label = s.moving ? "‹ Mover ›" : s.labels.get(i);
+            appTile(g, s, s.apps.get(i), label, 68 + i * 136f,
+                    top, s.row == 1 && s.col == i, i, tile);
+        }
+        addFavorite(g, 68 + s.apps.size() * 136f, top, s.row == 1 && s.col == s.apps.size(), s.focusReveal, tile);
+    }
+
+    private static void addFavorite(G g, float x, float y, boolean focused, float focusReveal, float tile) {
+        float cx = x + tile / 2, cy = y + tile / 2;
+        float radius = tile / 2 + (focused ? 2 + 3 * focusReveal : 0);
+        int ink = focused ? FG : GREY;
+        g.stroke(cx - radius, cy - radius, radius * 2, radius * 2, radius,
+                focused ? FG : DIM, focused ? 2.5f : 2, !focused);
+        for (int i = -2; i <= 2; i++) {
+            g.circle(cx + i * 6, cy, 2.2f, ink);
+            if (i != 0) g.circle(cx, cy + i * 6, 2.2f, ink);
+        }
+        if (focused) {
+            String label = "Añadir favoritos";
+            g.text(label, cx - g.measure(label, 14, G.SANS) / 2, cy + radius + 23, 14, G.SANS, FG);
         }
     }
 
     private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index, float tile) {
         float size = tile;
-        if (f) { x -= 5; y -= 5; size += 10; }
-        if (pkg == null) {
-            g.stroke(x, y, size, size, size / 2, f ? FG : DIM, 2, true);
-            for (int i = 0; i < 9; i++)
-                g.circle(x + size / 2 + (i % 3 - 1) * 18, y + size / 2 + (i / 3 - 1) * 18, 5, f ? FG : GREY);
-        } else {
-            int base = f ? FOCUS : CARD;
-            g.rect(x, y, size, size, size / 2, base);
-            if (s.originalIcons) g.icon(pkg, x, y, size, FG);
-            else {
-                float inner = size * 88f / 108f;
-                g.icon(pkg, x + (size - inner) / 2, y + (size - inner) / 2, inner, FG);
-            }
-            if (g.iconPending(pkg)) {
-                g.rect(x, y, size, size, size / 2, base);
-                skeletonDots(g, s, x + size * .15f, y + size * .15f, size * .7f, size * .7f, base, index);
-                s.iconLoading = true;
-            }
-            if (f) g.stroke(x, y, size, size, size / 2, FG, 2.5f, false);
+        if (f) {
+            float grow = 2 + 3 * s.focusReveal;
+            x -= grow;
+            y -= grow;
+            size += 2 * grow;
         }
+        int base = f ? FOCUS : CARD;
+        g.rect(x, y, size, size, size / 2, base);
+        if (s.originalIcons) g.icon(pkg, x, y, size, FG);
+        else {
+            float inner = size * 88f / 108f;
+            g.icon(pkg, x + (size - inner) / 2, y + (size - inner) / 2, inner, FG);
+        }
+        if (g.iconPending(pkg)) {
+            g.rect(x, y, size, size, size / 2, base);
+            skeletonDots(g, s, x + size * .15f, y + size * .15f, size * .7f, size * .7f, base, index);
+            s.iconLoading = true;
+        }
+        if (f) g.stroke(x, y, size, size, size / 2, FG, 2.5f, false);
         if (f) {
             label = fit(g, label, 14, G.SANS, 147);
             g.text(label, x + size / 2 - g.measure(label, 14, G.SANS) / 2, y + size + 23, 14, G.SANS, FG);
@@ -489,15 +631,23 @@ public final class Ui {
         String detail = s.artist.isEmpty() ? s.source : s.source.isEmpty() ? s.artist : s.artist + "  ·  " + s.source;
         g.text(fit(g, detail, 14, G.SANS, textWidth), textX, y + 88, 14, G.SANS, GREY);
         if (s.progress >= 0) {
-            for (int i = 0; i <= (int)(textWidth / 6); i++)
-                g.circle(textX + 1 + i * 6, y + 105, 1.8f,
-                        i < s.progress * (1 + (int)(textWidth / 6)) ? 0xFFF33732 : DIM);
+            float radius = 1.8f;
+            float rightInset = 24;
+            float start = textX + radius, end = x + width - rightInset - radius;
+            float baseline = y + height - inset - radius;
+            int intervals = Math.round((end - start) / 6);
+            int played = Math.round(s.progress * (intervals + 1));
+            for (int i = 0; i <= intervals; i++)
+                g.circle(start + (end - start) * i / intervals, baseline, radius,
+                        i < played ? 0xFFF33732 : DIM);
         }
         for (int i = 0; i < count; i++) {
             float cx = x + width - 42 - (count - 1 - i) * 58, cy = y + height / 2;
             boolean f = focus && s.col == i;
-            g.circle(cx, cy, 24, f ? FG : FOCUS);
-            String[] b = s.action(i) == 1 ? PREVIOUS : s.action(i) == 4 ? NEXT : s.playing ? PAUSE : PLAY;
+            g.circle(cx, cy, f ? 24 + 2 * s.focusReveal : 24, f ? FG : FOCUS);
+            int action = s.action(i);
+            String[] b = action == State.STOP_CONTROL ? STOP : action == 1 ? PREVIOUS
+                    : action == 4 ? NEXT : s.playing ? PAUSE : PLAY;
             glyph(g, b, cx - b[0].length() * 1.6f, cy - b.length * 1.6f, 3.2f, f ? BG : FG);
         }
     }
@@ -505,18 +655,18 @@ public final class Ui {
     private static void library(G g, State s) {
         int start = s.index / Navigation.PAGE * Navigation.PAGE;
         int pages = Math.max(1, (s.catalog.size() + Navigation.PAGE - 1) / Navigation.PAGE);
-        g.text("BIBLIOTECA", 68, 92, 40, G.DOT_BOLD, FG);
-        g.text((1 + start / Navigation.PAGE) + " / " + pages, 1160, 90, 24, G.DOT_BOLD, GREY);
+        g.text((1 + start / Navigation.PAGE) + " / " + pages, 1160, 109, 20, G.DOT_BOLD, GREY);
         if (s.catalog.isEmpty()) g.text("Sin aplicaciones visibles", 68, 213, 24, G.SANS, FG);
         for (int i = start; i < Math.min(start + Navigation.PAGE, s.catalog.size()); i++) {
             float x = 120 + (i - start) % Navigation.COLS * 168, y = 132 + (i - start) / Navigation.COLS * 132;
-            appTile(g, s, s.catalog.get(i), s.titles.get(i), x, y, i == s.index, i, 96);
+            appTile(g, s, s.catalog.get(i), s.titles.get(i), x, y, s.libraryTab < 0 && i == s.index, i, 96);
         }
         g.text("OK   Abrir       ·       Mantén OK   Editar favoritos u ocultar       ·       Atrás   Volver", 68, 696, 18, G.SANS, GREY);
     }
 
     private static final String[] NOTE = {"..###", "..#.#", "..#..", "###..", "###.."};
     private static final String[] PLAY = {"#...", "##..", "###.", "####", "###.", "##..", "#..."};
+    private static final String[] STOP = {"#####", "#####", "#####", "#####", "#####"};
     private static final String[] PAUSE = {"##.##", "##.##", "##.##", "##.##", "##.##"};
     private static final String[] NEXT = {"#...#", "##..#", "###.#", "##..#", "#...#"};
     private static final String[] PREVIOUS = {"#...#", "#..##", "#.###", "#..##", "#...#"};

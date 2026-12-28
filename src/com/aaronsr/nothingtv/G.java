@@ -3,6 +3,12 @@ package com.aaronsr.nothingtv;
 /** Lo mínimo que la interfaz necesita para dibujarse: Android en el TV, Java2D en la vista previa. */
 public interface G {
     int SANS = 0, DOT = 1, DOT_BOLD = 2;
+    default void beginMotion(float left, float top, float right, float bottom,
+                             float dx, float dy, float opacity) {}
+    default void endMotion() {}
+    default void beginHomeViewport(float offset) {}
+    default void endHomeViewport() {}
+    default void ambientBackdrop(float cardTop) {}
     void rect(float x, float y, float w, float h, float r, int color);
     void stroke(float x, float y, float w, float h, float r, int color, float width, boolean dashed);
     /** Puntos del fondo, cada "step" desde (x0, y0) hasta llenar el lienzo. */

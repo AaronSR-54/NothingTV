@@ -26,6 +26,8 @@ final class Suggestions {
         video.detail = original.detail;
         video.image = original.image;
         video.progress = original.progress;
+        video.remainingMillis = original.remainingMillis;
+        video.resume = original.resume;
         return video;
     }
 
@@ -60,7 +62,7 @@ final class Suggestions {
                     if (title.trim().isEmpty() || link.isEmpty() || "0".equals(value(c,"browsable"))) continue;
                     String channel = channels.getOrDefault(value(c,"channel_id"),"");
                     String category = channel.toLowerCase(Locale.ROOT);
-                    boolean resume = recent ? number(c,"watch_next_type") == 0 :
+                    boolean resume = recent ? "0".equals(value(c,"watch_next_type")) :
                             category.contains("seguir viendo") || category.contains("continue watching");
                     if (!seen.add(pkg+"\n"+link)) continue;
                     Ui.Program item = new Ui.Program();
@@ -71,7 +73,9 @@ final class Suggestions {
                     item.image = value(c,"thumbnail_uri");
                     if (item.image.isEmpty()) item.image = value(c,"poster_art_uri");
                     long duration = number(c,"duration_millis"), pos = number(c,"last_playback_position_millis");
-                    if (duration > 0 && pos > 0) item.progress = Math.min(1, pos/(float)duration);
+                    if (duration > 0 && pos > 0) item.progress = Math.min(1, pos / (float) duration);
+                    item.resume = (resume || item.progress > 0) && item.progress < 1;
+                    if (item.resume && duration > pos && pos > 0) item.remainingMillis = duration - pos;
                     item.detail = resume ? "Seguir viendo" : channel.isEmpty() || channel.equalsIgnoreCase(item.app)
                             ? "Recomendado" : channel;
                     List<Ui.Program> list = groups.computeIfAbsent(pkg, k -> new ArrayList<>());
@@ -84,6 +88,7 @@ final class Suggestions {
                 "com.amazon.amazonvideo.livingroom","com.google.android.youtube.tv","com.spotify.tv.android");
         List<String> keys = new ArrayList<>(groups.keySet());
         keys.sort(Comparator.comparingInt(k -> priority.contains(k) ? priority.indexOf(k) : priority.size()));
+        for (List<Ui.Program> group : groups.values()) group.sort(Comparator.comparing(p -> !p.resume));
         List<Ui.Program> result = new ArrayList<>();
         for (int i=0; i<10; i++) for (String key : keys) {
             List<Ui.Program> group = groups.get(key);

@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.provider.Settings;
+import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 
 public final class HomeRedirect extends AccessibilityService {
@@ -15,6 +16,12 @@ public final class HomeRedirect extends AccessibilityService {
             openHome();
             prefs.edit().putInt("home_boot", boot).apply();
         }
+    }
+
+    @Override protected boolean onKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() != KeyEvent.KEYCODE_HOME) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) openHome();
+        return true;
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {

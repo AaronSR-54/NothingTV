@@ -8,10 +8,14 @@ mkdir -p out
 tmp=$(mktemp -d out/tmp.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/dex"
-javac --release 8 -encoding UTF-8 -cp "$jar" -d "$tmp/classes" src/com/aaronsr/nothingtv/*.java
-"$bt/d8" --min-api 26 --lib "$jar" --output "$tmp/dex" "$tmp"/classes/com/aaronsr/nothingtv/*.class
+cp -R assets "$tmp/assets"
+./icons/render.sh "$tmp/assets/icons"
+cp icons/LICENSE.md "$tmp/assets/icons/LICENSE.md"
 "$bt/aapt2" compile --dir res -o "$tmp/res.zip"
-"$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -A assets -o "$tmp/app.apk" "$tmp/res.zip"
+"$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -A "$tmp/assets" --java "$tmp/generated" -o "$tmp/app.apk" "$tmp/res.zip"
+javac --release 8 -encoding UTF-8 -cp "$jar" -d "$tmp/classes" \
+    "$tmp/generated/com/aaronsr/nothingtv/R.java" src/com/aaronsr/nothingtv/*.java
+"$bt/d8" --min-api 26 --lib "$jar" --output "$tmp/dex" "$tmp"/classes/com/aaronsr/nothingtv/*.class
 (cd "$tmp/dex" && zip -q ../app.apk classes.dex)
 "$bt/zipalign" -f 4 "$tmp/app.apk" "$tmp/aligned.apk"
 umask 077

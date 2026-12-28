@@ -76,6 +76,24 @@ public final class Mono {
             clearStrays(alpha, w, h);
         }
 
+        return crop(alpha, w, h);
+    }
+
+    /** Usa la transparencia de una capa de Android cuando deja ver una figura separada. */
+    static Mono fromLayer(int[] argb, int w, int h) {
+        int[] alpha = new int[argb.length];
+        for (int i = 0; i < argb.length; i++) alpha[i] = argb[i] >>> 24;
+        Mono layer = crop(alpha, w, h);
+        return layer != null && !layer.isSolidBlock() ? layer : null;
+    }
+
+    boolean isSolidBlock() {
+        int solid = 0;
+        for (int pixel : pixels) if ((pixel >>> 24) >= 128) solid++;
+        return solid >= pixels.length * .9f;
+    }
+
+    private static Mono crop(int[] alpha, int w, int h) {
         int left = w, top = h, right = -1, bottom = -1;
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)

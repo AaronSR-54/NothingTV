@@ -1,5 +1,6 @@
 package com.aaronsr.nothingtv;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlarmManager;
 import android.app.PendingIntent;
@@ -9,6 +10,7 @@ import android.content.ComponentName;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.SharedPreferences;
@@ -16,6 +18,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.pm.PackageInfo;
 import android.graphics.*;
+import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
@@ -71,7 +74,7 @@ public class MainActivity extends Activity {
     private final Map<String, Bitmap> icons = new LinkedHashMap<String, Bitmap>(48, .75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> item) { return size() > 40; }
     };
-    private static final int DOTS = 44;
+    private static final int ICON_DOTS = 30;
     private final Set<String> pending = new HashSet<String>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     /** Sube cuando se vacían los iconos, para descartar los que aún se estaban preparando. */
@@ -127,9 +130,37 @@ public class MainActivity extends Activity {
         screen.requestFocus();
     }
 
+    private String pendingProgramFocus;
+
+    private void rememberLaunch(String kind, String key) {
+        prefs().edit().putString("launchKind", kind).putString("launchKey", key).apply();
+    }
+
+    private void restoreLaunchFocus() {
+        String key = prefs().getString("launchKey", "");
+        switch (prefs().getString("launchKind", "")) {
+            case "favorite":
+                int favorite = state.apps.indexOf(key);
+                if (favorite >= 0) state.col = state.lastApp = favorite;
+                break;
+            case "app":
+                int app = state.catalog.indexOf(key);
+                if (app >= 0) {
+                    state.index = app;
+                    openLibrary(false);
+                }
+                break;
+            case "program":
+                pendingProgramFocus = key;
+                break;
+        }
+    }
+
     private SharedPreferences prefs() {
         return getSharedPreferences("config", 0);
     }
+
+    private boolean firstResume = true;
 
     @Override protected void onResume() {
         super.onResume();
@@ -141,8 +172,13 @@ public class MainActivity extends Activity {
         state.deviceName = deviceName.trim().toUpperCase(java.util.Locale.ROOT);
         try {
             getContentResolver().registerContentObserver(TvContract.PreviewPrograms.CONTENT_URI, true, programObserver);
+            getContentResolver().registerContentObserver(TvContract.WatchNextPrograms.CONTENT_URI, true, programObserver);
         } catch (SecurityException ignored) {}
         loadApps();
+        if (firstResume) {
+            firstResume = false;
+            restoreLaunchFocus();
+        }
         loadInputs();
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (tim != null) tim.registerCallback(inputChanges, handler);
@@ -237,6 +273,7 @@ public class MainActivity extends Activity {
         if (focused != null && state.apps.contains(focused)) state.col = state.apps.indexOf(focused);
         state.col = Math.max(0, Math.min(state.col, Ui.columns(state, state.row) - 1));
         if (state.row == 1) state.lastApp = state.col;
+        if (state.library && state.catalog.isEmpty() && state.libraryTab < 0) state.libraryTab = 1;
         refreshSuggestions();
     }
 
@@ -277,7 +314,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(showSkeleton);
         state.suggestionsLoading = enabled;
         state.suggestionsSkeleton = false;
-        if (enabled && state.programs.isEmpty()) handler.postDelayed(showSkeleton, 250);
+        if (enabled && state.programs.isEmpty() && state.resumed.isEmpty()) handler.postDelayed(showSkeleton, 250);
         screen.invalidate();
         Map<String,String> visible = new HashMap<>(names);
         // TizenTube usa el canal de YouTube aunque su lanzador esté oculto.
@@ -306,6 +343,8 @@ public class MainActivity extends Activity {
                 } else if (names.containsKey(p.pkg) && (selected == null || selected.contains(p.pkg))) cards.add(p);
             }
         }
+        Set<String> hidden = prefs().getStringSet("hiddenPrograms", Collections.emptySet());
+        cards.removeIf(p -> hidden.contains(programKey(p)));
         showSuggestions(cards);
     }
 
@@ -366,26 +405,93 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(showSkeleton);
         state.suggestionsLoading = false;
         state.suggestionsSkeleton = false;
-        String current = state.programs.isEmpty() ? "" : state.programs.get(state.programIndex).link;
-        state.programs = cards;
-        state.programIndex = 0;
-        for (int i=0; i<cards.size(); i++)
-            if (cards.get(i).link.equals(current)) state.programIndex = i;
-        if (state.row == 4) {
-            if (cards.isEmpty()) { state.row = 1; state.col = state.lastApp; }
-            else state.col = state.programIndex;
+        String focused = pendingProgramFocus;
+        if (Ui.State.mediaRow(state.row) && state.col < state.media(state.row).size())
+            focused = programKey(state.media(state.row).get(state.col));
+        List<Ui.Program> resumed = new ArrayList<>(), recommended = new ArrayList<>();
+        for (Ui.Program card : cards) (card.resume ? resumed : recommended).add(card);
+        replaceMediaRow(Ui.State.CONTINUE, resumed);
+        replaceMediaRow(Ui.State.FOR_YOU, recommended);
+        pendingProgramFocus = null;
+        for (int row : new int[]{Ui.State.CONTINUE, Ui.State.FOR_YOU}) {
+            int index = findProgram(state.media(row), focused);
+            if (index >= 0) {
+                state.row = row;
+                state.col = index;
+                state.setMediaIndex(row, index);
+                break;
+            }
+        }
+        if (Ui.State.mediaRow(state.row)) {
+            if (state.media(state.row).isEmpty()) {
+                int other = state.row == Ui.State.CONTINUE ? Ui.State.FOR_YOU : Ui.State.CONTINUE;
+                if (state.media(other).isEmpty()) focusFavorites();
+                else state.row = other;
+            }
+            if (Ui.State.mediaRow(state.row)) state.col = state.mediaIndex(state.row);
         }
         screen.invalidate();
     }
 
+    private void replaceMediaRow(int row, List<Ui.Program> next) {
+        List<Ui.Program> previous = state.media(row);
+        int selected = state.mediaIndex(row);
+        int index = previous.isEmpty() ? -1 : findProgram(next, programKey(previous.get(selected)));
+        state.setMediaIndex(row, index >= 0 ? index : Math.max(0, Math.min(selected, next.size() - 1)));
+        if (row == Ui.State.CONTINUE) state.resumed = next;
+        else state.programs = next;
+    }
+
+    private static int findProgram(List<Ui.Program> programs, String key) {
+        if (key == null) return -1;
+        for (int i = 0; i < programs.size(); i++)
+            if (programKey(programs.get(i)).equals(key)) return i;
+        return -1;
+    }
+
+    private static String programKey(Ui.Program item) {
+        return item.pkg + "\n" + item.link;
+    }
+
     private void openProgram() {
-        Ui.Program item = state.programs.get(state.col);
+        Ui.Program item = state.media(state.row).get(state.col);
         Intent i = Suggestions.intent(this,item);
         if (i == null) {
             notice("Abriendo " + item.app);
             i = launchIntent(item.pkg);
         }
-        start(i);
+        if (start(i)) rememberLaunch("program", programKey(item));
+    }
+
+    private void programMenu(Ui.Program item) {
+        contextMenu(item.title, new String[]{"Ocultar este título"}, i -> {
+                    Set<String> hidden = new HashSet<>(prefs().getStringSet("hiddenPrograms", Collections.emptySet()));
+                    hidden.add(programKey(item));
+                    prefs().edit().putStringSet("hiddenPrograms", hidden).apply();
+                    filterSuggestions();
+                });
+    }
+
+    private void moveFavorite(String pkg) {
+        int position = state.apps.indexOf(pkg);
+        if (position < 0) return;
+        screen.showPage(false);
+        state.row = 1;
+        state.col = state.lastApp = position;
+        state.moving = true;
+        screen.invalidate();
+    }
+
+    private void favoriteMenu(String pkg) {
+        contextMenu(names.get(pkg), new String[]{"Mover favorito", "Quitar de favoritos"}, i -> {
+                    if (i == 0) moveFavorite(pkg);
+                    else {
+                        List<String> next = new ArrayList<>(state.apps);
+                        next.remove(pkg);
+                        saveOrder(next);
+                        loadApps();
+                    }
+                });
     }
 
     private void saveOrder(List<String> apps) {
@@ -500,9 +606,7 @@ public class MainActivity extends Activity {
                 }
             }
         }
-        if (state.row == 2 && state.inputs.isEmpty()) {
-            state.row = 1;
-        }
+        if (state.row == 2 && state.inputs.isEmpty()) focusFavorites();
         state.col = Math.max(0, Math.min(state.col, Ui.columns(state, state.row) - 1));
     }
 
@@ -627,13 +731,19 @@ public class MainActivity extends Activity {
 
     private final List<MediaController> observed = new ArrayList<>();
     private PlaybackState playback;
+    private final Map<android.media.session.MediaSession.Token, Boolean> dismissedPlayers = new HashMap<>();
     private long duration;
 
     private void follow(List<MediaController> all) {
         for (MediaController c : observed) c.unregisterCallback(changes);
         observed.clear();
         if (all != null) observed.addAll(all);
-        for (MediaController c : observed) c.registerCallback(changes, handler);
+        Set<android.media.session.MediaSession.Token> active = new HashSet<>();
+        for (MediaController c : observed) {
+            active.add(c.getSessionToken());
+            c.registerCallback(changes, handler);
+        }
+        dismissedPlayers.keySet().retainAll(active);
         music();
     }
 
@@ -642,15 +752,22 @@ public class MainActivity extends Activity {
         PlaybackState now = null;
         for (MediaController c : observed) {
             PlaybackState p = c.getPlaybackState();
-            if (p == null) continue;
-            if (p.getState() == PlaybackState.STATE_PLAYING ||
-                    p.getState() == PlaybackState.STATE_BUFFERING) {
+            android.media.session.MediaSession.Token token = c.getSessionToken();
+            int status = p == null ? PlaybackState.STATE_NONE : p.getState();
+            boolean playing = status == PlaybackState.STATE_PLAYING || status == PlaybackState.STATE_BUFFERING;
+            boolean paused = status == PlaybackState.STATE_PAUSED;
+            Boolean waitingForPause = dismissedPlayers.get(token);
+            if (waitingForPause != null) {
+                if (paused) dismissedPlayers.put(token, false);
+                if (paused || (playing && waitingForPause)) continue;
+                dismissedPlayers.remove(token);
+            }
+            if (playing && (now == null || now.getState() == PlaybackState.STATE_PAUSED)) {
                 selected = c;
                 now = p;
-                break;
-            }
-            if (p.getState() == PlaybackState.STATE_PAUSED && c.getMetadata() != null &&
-                    (now == null || p.getLastPositionUpdateTime() > now.getLastPositionUpdateTime())) {
+            } else if (paused && c.getMetadata() != null &&
+                    (now == null || (now.getState() == PlaybackState.STATE_PAUSED &&
+                            p.getLastPositionUpdateTime() > now.getLastPositionUpdateTime()))) {
                 selected = c;
                 now = p;
             }
@@ -680,11 +797,11 @@ public class MainActivity extends Activity {
             long toggle = state.playing ? PlaybackState.ACTION_PAUSE : PlaybackState.ACTION_PLAY;
             if ((actions & (toggle | PlaybackState.ACTION_PLAY_PAUSE)) != 0) state.controls |= 2;
             if ((actions & PlaybackState.ACTION_SKIP_TO_NEXT) != 0) state.controls |= 4;
+            state.controls |= Ui.State.STOP_CONTROL;
         }
         if (state.row == 3) {
             if (state.controls == 0) {
-                state.row = 1;
-                state.col = state.lastApp;
+                focusFavorites();
             } else {
                 state.col = 0;
                 if ((state.controls & previous) != 0)
@@ -751,9 +868,6 @@ public class MainActivity extends Activity {
         photo.setLocalMatrix(matrix);
         paint.setShader(photo);
         canvas.drawRoundRect(new RectF(0,0,w,h),22*k,22*k,paint);
-        paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_OVER));
-        paint.setShader(new LinearGradient(0,h*.38f,0,h,0x000B0B0C,0xEF0B0B0C,Shader.TileMode.CLAMP));
-        canvas.drawRoundRect(new RectF(0,0,w,h),22*k,22*k,paint);
         return bitmap;
     }
 
@@ -802,7 +916,8 @@ public class MainActivity extends Activity {
         if (System.currentTimeMillis() - lastWeather <= 1800000) return;
         final String city = prefs().getString("city", "");
         final String lat = prefs().getString("city_lat", ""), lon = prefs().getString("city_lon", "");
-        if (city.isEmpty() && lat.isEmpty()) return;
+        state.weatherConfigured = !city.isEmpty() || (!lat.isEmpty() && !lon.isEmpty());
+        if (!state.weatherConfigured) return;
         lastWeather = System.currentTimeMillis();
         state.weatherLoading = true;
         final int request = weatherGeneration;
@@ -869,11 +984,20 @@ public class MainActivity extends Activity {
         return new JSONObject(body.toString());
     }
 
-    private void start(Intent i) {
-        if (i == null) { notice("Aplicación no disponible"); return; }
+    private boolean start(Intent i) {
+        if (i == null) { notice("Aplicación no disponible"); return false; }
+        if (tryStart(i)) return true;
+        notice("No se pudo abrir");
+        return false;
+    }
+
+    private boolean tryStart(Intent intent) {
         try {
-            startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        } catch (Exception ignored) { notice("No se pudo abrir"); }
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            return false;
+        }
     }
 
     private void quickSettings() {
@@ -890,25 +1014,26 @@ public class MainActivity extends Activity {
         if (state.moving) {
             drop();
         } else if (state.row == 0) {
-            int button = state.col + (state.timer == null ? 1 : 0);
-            if (button == 0) nextTimer();
-            else if (button == 1) {
-                String current = prefs().getString("theme", "auto");
-                String mode = "auto".equals(current) ? "claro" : "claro".equals(current) ? "oscuro" : "auto";
-                prefs().edit().putString("theme", mode).apply();
-                theme();
-            } else if (button == 2) handler.post(this::options);
-            else if (button == 3) quickSettings();
-            screen.invalidate();
+            pressHeader(state.col);
         } else if (state.row == 2) {
             if (state.col < inputIds.size()) openInput(inputIds.get(state.col));
         } else if (state.row == 1) {
-            if (state.col == state.apps.size()) openLibrary();
-            else start(launchIntent(state.apps.get(state.col)));
-        } else if (state.row == 4) {
+            if (state.col == state.apps.size()) chooseApps();
+            else {
+                String pkg = state.apps.get(state.col);
+                if (start(launchIntent(pkg))) rememberLaunch("favorite", pkg);
+            }
+        } else if (Ui.State.mediaRow(state.row)) {
             openProgram();
         } else if (player == null || state.track == null) {
             return;
+        } else if (state.action(state.col) == Ui.State.STOP_CONTROL) {
+            dismissedPlayers.put(player.getSessionToken(), state.playing);
+            long actions = playback.getActions();
+            if ((actions & PlaybackState.ACTION_STOP) != 0) player.getTransportControls().stop();
+            else if (state.playing && (actions & (PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE)) != 0)
+                player.getTransportControls().pause();
+            music();
         } else if (state.action(state.col) == 1) {
             player.getTransportControls().skipToPrevious();
         } else if (state.action(state.col) == 4) {
@@ -920,13 +1045,33 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pressHeader(int column) {
+        if (column < 2) return;
+        int button = column - 2 + (state.timer == null ? 1 : 0);
+        if (button == 0) nextTimer();
+        else if (button == 1) {
+            String current = prefs().getString("theme", "auto");
+            String mode = "auto".equals(current) ? "claro" : "claro".equals(current) ? "oscuro" : "auto";
+            prefs().edit().putString("theme", mode).apply();
+            theme();
+        } else if (button == 2) handler.post(this::options);
+        else if (button == 3) quickSettings();
+        screen.invalidate();
+    }
+
+    private void focusFavorites() {
+        state.row = 1;
+        state.col = Math.min(state.lastApp, state.apps.size());
+    }
+
     private void logFocus() {
         android.util.Log.i("NothingTV", state.library ? "library " + state.index
                 : "home " + state.row + " " + state.col);
     }
 
-    private void openLibrary() {
-        state.library = true;
+    private void openLibrary(boolean fromTab) {
+        screen.showPage(true);
+        state.libraryTab = fromTab || state.catalog.isEmpty() ? 1 : -1;
         logFocus();
         screen.invalidate();
     }
@@ -941,6 +1086,13 @@ public class MainActivity extends Activity {
         optionRow(home, "Apps favoritas", "Elige qué apps aparecen en Inicio", "", this::chooseApps);
         optionRow(home, "Recomendaciones", "Fuentes y fila Para ti",
                 prefs().getBoolean("suggestions", true) ? "ACTIVAS" : "OCULTAS", this::chooseSuggestions);
+        int hiddenPrograms = prefs().getStringSet("hiddenPrograms", Collections.emptySet()).size();
+        if (hiddenPrograms > 0) {
+            optionRow(home, "Títulos ocultos", "Volver a mostrarlos en Para ti", "" + hiddenPrograms, () -> {
+                prefs().edit().remove("hiddenPrograms").apply();
+                filterSuggestions();
+            });
+        }
 
         LinearLayout look = optionSection(content, "APARIENCIA");
         String iconMode = prefs().getString("icons", "lisos");
@@ -971,6 +1123,30 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(content);
+        int scrollHeight = (hidden.isEmpty() ? 460 : 530) * dp;
+        showMenu("Opciones", scroll, Math.min(scrollHeight,
+                (int)(getResources().getDisplayMetrics().heightPixels * .76f)), 720, -1);
+    }
+
+    private void contextMenu(String title, String[] choices, java.util.function.IntConsumer action) {
+        int dp = (int)(getResources().getDisplayMetrics().density + .5f);
+        LinearLayout items = new LinearLayout(this);
+        items.setOrientation(LinearLayout.VERTICAL);
+        items.setPadding(10*dp, 4*dp, 10*dp, 0);
+        for (String choice : choices) optionRow(items, choice, "", "", null);
+        AlertDialog dialog = showMenu(title, items, -2, 440, screen.okDownTime);
+        for (int i = 0; i < choices.length; i++) {
+            final int choice = i;
+            items.getChildAt(i).setOnClickListener(v -> {
+                dialog.dismiss();
+                action.accept(choice);
+            });
+        }
+        items.getChildAt(0).requestFocus();
+    }
+
+    private AlertDialog showMenu(String heading, View content, int height, int maxWidth, long openingPress) {
+        int dp = (int)(getResources().getDisplayMetrics().density + .5f);
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setPadding(0, 0, 0, 14*dp);
@@ -979,22 +1155,31 @@ public class MainActivity extends Activity {
         surface.setCornerRadius(20*dp);
         shell.setBackground(surface);
         TextView title = new TextView(this);
-        title.setText("Opciones");
+        title.setText(heading);
         title.setTextSize(25);
         title.setTypeface(screen.fonts[G.DOT_BOLD]);
         title.setTextColor(state.light ? 0xFF141416 : 0xFFF4F4F4);
         title.setPadding(26*dp, 20*dp, 26*dp, 8*dp);
+        title.setMaxLines(2);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         shell.addView(title, new LinearLayout.LayoutParams(-1, -2));
-        int scrollHeight = (hidden.isEmpty() ? 460 : 530) * dp;
-        shell.addView(scroll, new LinearLayout.LayoutParams(-1, Math.min(scrollHeight,
-                (int)(getResources().getDisplayMetrics().heightPixels * .76f))));
+        shell.addView(content, new LinearLayout.LayoutParams(-1, height));
         AlertDialog dialog = new AlertDialog.Builder(this, dialogTheme()).setView(shell).create();
+        dialog.setOnKeyListener((d, code, event) ->
+                isConfirm(code) && event.getDownTime() == openingPress);
+        if (dialog.getWindow() != null)
+            dialog.getWindow().setWindowAnimations(ValueAnimator.areAnimatorsEnabled() ? R.style.OptionsMotion : 0);
         dialog.show();
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
-            int width = Math.min((int)(getResources().getDisplayMetrics().widthPixels * .74f), 720*dp);
+            int width = Math.min((int)(getResources().getDisplayMetrics().widthPixels * .74f), maxWidth*dp);
             dialog.getWindow().setLayout(width, -2);
         }
+        return dialog;
+    }
+
+    private static boolean isConfirm(int key) {
+        return key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
     }
 
     private void checkForUpdate() {
@@ -1210,13 +1395,14 @@ public class MainActivity extends Activity {
         TextView name = new TextView(this);
         name.setText(title);
         name.setTextSize(16);
+        name.setTypeface(screen.fonts[G.SANS]);
         name.setTextColor(state.light ? 0xFF171719 : 0xFFF2F2F2);
         TextView description = new TextView(this);
         description.setText(detail);
         description.setTextSize(12);
         description.setTextColor(state.light ? 0xFF747478 : 0xFFAAAAAE);
         labels.addView(name);
-        labels.addView(description);
+        if (!detail.isEmpty()) labels.addView(description);
         row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
         if (!value.isEmpty()) {
             TextView stateText = new TextView(this);
@@ -1232,7 +1418,7 @@ public class MainActivity extends Activity {
         arrow.setTextColor(state.light ? 0xFF77777B : 0xFF99999D);
         arrow.setPadding(10*dp, 0, 0, 0);
         row.addView(arrow, new LinearLayout.LayoutParams(-2, -2));
-        row.setOnClickListener(v -> action.run());
+        if (action != null) row.setOnClickListener(v -> action.run());
         parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
@@ -1302,10 +1488,21 @@ public class MainActivity extends Activity {
     private void libraryPress(boolean held) {
         if (state.catalog.isEmpty()) return;
         String pkg = state.catalog.get(state.index);
-        if (!held) { start(launchIntent(pkg)); return; }
+        if (!held) {
+            if (start(launchIntent(pkg))) rememberLaunch("app", pkg);
+            return;
+        }
         boolean pinned = state.apps.contains(pkg);
-        String[] choices = {pinned ? "Quitar de favoritos" : "Añadir a favoritos", "Ocultar en NothingTV", "Información"};
-        new AlertDialog.Builder(this, dialogTheme()).setTitle(names.get(pkg)).setItems(choices, (dialog,i) -> {
+        List<String> actions = new ArrayList<>(Arrays.asList(
+                pinned ? "Quitar de favoritos" : "Añadir a favoritos", "Ocultar en NothingTV", "Información"));
+        if (pinned) actions.add(0, "Mover favorito");
+        String[] choices = actions.toArray(new String[0]);
+        contextMenu(names.get(pkg), choices, i -> {
+            if (pinned && i == 0) {
+                moveFavorite(pkg);
+                return;
+            }
+            if (pinned) i--;
             if (i == 2) {
                 start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + pkg)));
                 return;
@@ -1322,7 +1519,7 @@ public class MainActivity extends Activity {
             saveOrder(next);
             loadApps();
             screen.invalidate();
-        }).show();
+        });
     }
 
     /** Marcar y desmarcar apps; el orden es el orden en que se marcan. */
@@ -1358,7 +1555,11 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (state.moving) drop();
-        else if (state.library) { state.library = false; logFocus(); screen.invalidate(); }
+        else if (state.library) {
+            screen.showPage(false);
+            if (state.row == 0 && state.col == 1) state.col = 0;
+            logFocus();
+        }
         else finish();
     }
 
@@ -1380,6 +1581,7 @@ public class MainActivity extends Activity {
             return Mono.of(px, b.getWidth(), b.getHeight());
         }
         Mono m = custom(pkg);
+        if (m == null) m = bundledIcon(pkg);
         if (m == null) m = shape(pkg);
         if (m == null) return null;
         dir.mkdirs();
@@ -1418,7 +1620,18 @@ public class MainActivity extends Activity {
         if (dir == null) return null;
         File file = new File(dir, pkg + ".png");
         if (!file.isFile()) return null;
-        Bitmap image = BitmapFactory.decodeFile(file.getPath());
+        return drawnIcon(BitmapFactory.decodeFile(file.getPath()));
+    }
+
+    private Mono bundledIcon(String pkg) {
+        try (InputStream input = getAssets().open("icons/" + pkg + ".png")) {
+            return drawnIcon(BitmapFactory.decodeStream(input));
+        } catch (java.io.IOException ignored) {
+            return null;
+        }
+    }
+
+    private static Mono drawnIcon(Bitmap image) {
         if (image == null) return null;
         float k = Math.min(1f, 512f / Math.max(image.getWidth(), image.getHeight()));
         int w = Math.max(16, Math.round(image.getWidth() * k)), h = Math.max(16, Math.round(image.getHeight() * k));
@@ -1429,17 +1642,36 @@ public class MainActivity extends Activity {
 
     private Mono shape(String pkg) {
         try {
-            Drawable d = icon(getPackageManager().getApplicationInfo(pkg, 0));
-            int n = 384;
-            Bitmap full = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
-            d.setBounds(0, 0, n, n);
-            d.draw(new Canvas(full));
-            int[] px = new int[n * n];
-            full.getPixels(px, 0, n, 0, 0, n, n);
-            return Mono.from(px, n, n);
-        } catch (Exception e) {
+            Drawable drawable = icon(getPackageManager().getApplicationInfo(pkg, 0));
+            int size = 384;
+            if (drawable instanceof AdaptiveIconDrawable) {
+                AdaptiveIconDrawable adaptive = (AdaptiveIconDrawable) drawable;
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    Mono themed = iconLayer(adaptive.getMonochrome(), size);
+                    if (themed != null) return themed;
+                }
+                Mono foreground = iconLayer(adaptive.getForeground(), size);
+                if (foreground != null) return foreground;
+            }
+            Mono extracted = Mono.from(iconPixels(drawable, size), size, size);
+            return extracted != null && !extracted.isSolidBlock() ? extracted : null;
+        } catch (Exception ignored) {
             return null;
         }
+    }
+
+    private static Mono iconLayer(Drawable layer, int size) {
+        if (layer == null) return null;
+        return Mono.fromLayer(iconPixels(layer, size), size, size);
+    }
+
+    private static int[] iconPixels(Drawable drawable, int size) {
+        Bitmap image = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        drawable.setBounds(0, 0, size, size);
+        drawable.draw(new Canvas(image));
+        int[] pixels = new int[size * size];
+        image.getPixels(pixels, 0, size, 0, 0, size, size);
+        return pixels;
     }
 
     /** El icono en su mayor resolución, no en la que corresponde a la densidad del TV. */
@@ -1460,6 +1692,36 @@ public class MainActivity extends Activity {
         private final Typeface[] fonts;
         private Canvas canvas;
         private boolean okDown;
+        private long okDownTime;
+        private final Runnable holdConfirm = () -> {
+            if (!okDown || !hasWindowFocus() || state.moving) return;
+            if (state.library && state.libraryTab < 0 && !state.catalog.isEmpty()) {
+                okDown = false;
+                libraryPress(true);
+            } else if (!state.library && state.row == 1 && state.col < state.apps.size()) {
+                okDown = false;
+                favoriteMenu(state.apps.get(state.col));
+            } else if (!state.library && Ui.State.mediaRow(state.row) && state.col < state.media(state.row).size()) {
+                okDown = false;
+                programMenu(state.media(state.row).get(state.col));
+            } else if (!state.library && state.row == 2 && state.col < inputIds.size()) {
+                okDown = false;
+                int input = state.col;
+                contextMenu(state.inputs.get(input), new String[]{"Cambiar nombre"}, i -> {
+                    if (input < inputIds.size()) renameInput(input);
+                });
+            }
+        };
+
+        private void cancelConfirm() {
+            okDown = false;
+            handler.removeCallbacks(holdConfirm);
+        }
+
+        @Override public void onWindowFocusChanged(boolean focused) {
+            super.onWindowFocusChanged(focused);
+            if (!focused) cancelConfirm();
+        }
         private String iconMode = "lisos";
         private String lastIcon, lastKey;
 
@@ -1471,6 +1733,215 @@ public class MainActivity extends Activity {
                     Typeface.createFromAsset(c.getAssets(), "doto700.ttf")};
         }
 
+        private final Motion page = new Motion(1), tab = new Motion(0), tabFocus = new Motion(0);
+        private final Motion focus = new Motion(1), cards = new Motion(1), catalog = new Motion(1);
+        private final Motion weather = new Motion(1), player = new Motion(1), homeScroll = new Motion(0);
+        private int lastFocus = Integer.MIN_VALUE, lastCatalogPage, lastCardsPage, lastWeather;
+        private boolean hadCards, hadTrack;
+        private final Motion backdrop = new Motion(1);
+        private final Paint backdropPaint = new Paint(Paint.DITHER_FLAG);
+        private Bitmap backdropPoster;
+        private Shader previousBackdrop, currentBackdrop;
+        private float backdropTop;
+
+        @Override public void ambientBackdrop(float cardTop) {
+            Bitmap poster = null;
+            if (Ui.State.mediaRow(state.row) && state.col >= 0 && state.col < state.media(state.row).size()) {
+                Ui.Program item = state.media(state.row).get(state.col);
+                if (!item.image.isEmpty()) poster = images.get(item.pkg + "|" + item.image);
+            }
+            if (poster != backdropPoster || cardTop != backdropTop) {
+                if (backdrop.value >= .5f) previousBackdrop = currentBackdrop;
+                backdropPoster = poster;
+                backdropTop = cardTop;
+                currentBackdrop = poster == null ? null : backdropShader(poster, cardTop);
+                if (ValueAnimator.areAnimatorsEnabled()) backdrop.reveal(330);
+                else backdrop.snap(1);
+            }
+            if (backdrop.value == 1) previousBackdrop = null;
+            int opacity = state.light ? 72 : 30;
+            drawBackdrop(previousBackdrop, opacity * (1 - backdrop.value));
+            drawBackdrop(currentBackdrop, opacity * backdrop.value);
+        }
+
+        private Shader backdropShader(Bitmap poster, float top) {
+            float[] hsv = new float[3];
+            double hueX = 0, hueY = 0, weightSum = 0;
+            // Solo la parte superior de la portada aporta color: abajo está el sombreado del título.
+            for (int row = 1; row <= 4; row++) {
+                for (int column = 1; column <= 8; column++) {
+                    int pixel = poster.getPixel(column * poster.getWidth() / 9,
+                            row * poster.getHeight() / 8);
+                    Color.colorToHSV(pixel, hsv);
+                    float weight = hsv[1] * hsv[1] * hsv[2] * Color.alpha(pixel) / 255f;
+                    double angle = Math.toRadians(hsv[0]);
+                    hueX += Math.cos(angle) * weight;
+                    hueY += Math.sin(angle) * weight;
+                    weightSum += weight;
+                }
+            }
+            float hue = (float) ((Math.toDegrees(Math.atan2(hueY, hueX)) + 360) % 360);
+            float saturation = (float) (.44 * Math.min(1, Math.hypot(hueX, hueY) /
+                    Math.max(2, weightSum)));
+            int tint = Color.HSVToColor(new float[] {hue, saturation, .80f});
+            int rgb = tint & 0x00FFFFFF;
+
+            RadialGradient fade = new RadialGradient(0, 0, 1,
+                    new int[] {rgb | 0xFF000000, rgb | 0x90000000, rgb | 0x24000000, rgb},
+                    new float[] {0, .40f, .73f, 1}, Shader.TileMode.CLAMP);
+            Matrix spread = new Matrix();
+            spread.setScale(Ui.WIDTH * .72f, Ui.HEIGHT - top + 134);
+            spread.postTranslate(Ui.WIDTH * .5f, Ui.HEIGHT);
+            fade.setLocalMatrix(spread);
+            return fade;
+        }
+
+        private void drawBackdrop(Shader shader, float opacity) {
+            if (shader == null || opacity < 1) return;
+            backdropPaint.setShader(shader);
+            backdropPaint.setAlpha(Math.round(opacity));
+            canvas.drawRect(0, backdropTop - 135, Ui.WIDTH, Ui.HEIGHT, backdropPaint);
+        }
+
+        private final class Motion {
+            float value, target;
+            ValueAnimator animator;
+
+            Motion(float initial) { snap(initial); }
+
+            void snap(float end) {
+                if (animator != null) animator.cancel();
+                value = target = end;
+            }
+
+            void to(float end, long duration) {
+                if (target == end) return;
+                if (animator != null) animator.cancel();
+                target = end;
+                animator = ValueAnimator.ofFloat(value, end);
+                animator.setDuration(duration);
+                animator.setInterpolator(new android.view.animation.PathInterpolator(.23f, 1, .32f, 1));
+                animator.addUpdateListener(a -> {
+                    value = (Float) a.getAnimatedValue();
+                    postInvalidateOnAnimation();
+                });
+                animator.start();
+            }
+
+            void reveal(long duration) {
+                snap(0);
+                to(1, duration);
+            }
+        }
+
+        void showPage(boolean library) {
+            if (state.library == library) return;
+            state.library = library;
+            if (library) {
+                backdrop.snap(1);
+                backdropPoster = null;
+                previousBackdrop = currentBackdrop = null;
+                backdropPaint.setShader(null);
+            }
+            state.pageDirection = library ? 1 : -1;
+            tab.to(library ? 1 : 0, 240);
+            page.reveal(240);
+            invalidate();
+        }
+
+        private void updateMotion() {
+            int header = state.library ? state.libraryTab : state.row == 0 ? state.col : -1;
+            boolean tabSelected = header == 0 || header == 1;
+            int selection = state.library ? 10000 + (header < 0 ? state.index : 1000 + header)
+                    : 100 * state.row + state.col;
+            int catalogPage = state.index / Navigation.PAGE;
+            int cardsPage = state.mediaIndex(state.row) / 5;
+            boolean hasCards = !state.programs.isEmpty() || !state.resumed.isEmpty();
+            int weatherMode = !state.weather.isEmpty() ? 2 : state.weatherConfigured || state.weatherLoading ? 1 : 0;
+            boolean hasTrack = state.track != null;
+            boolean first = lastFocus == Integer.MIN_VALUE;
+            float scrollTarget = Ui.homeScrollTarget(state);
+            if (first || state.library || !ValueAnimator.areAnimatorsEnabled()) homeScroll.snap(scrollTarget);
+            else homeScroll.to(scrollTarget, 260);
+            state.homeOffset = homeScroll.value;
+
+            if (first || !ValueAnimator.areAnimatorsEnabled()) {
+                tab.snap(state.library ? 1 : 0);
+                tabFocus.snap(tabSelected ? 1 : 0);
+                page.snap(1);
+                focus.snap(1);
+                catalog.snap(1);
+                cards.snap(1);
+                weather.snap(1);
+                player.snap(1);
+                if (first && ValueAnimator.areAnimatorsEnabled()) page.reveal(240);
+            } else {
+                tabFocus.to(tabSelected ? 1 : 0, 120);
+                if (selection != lastFocus) focus.reveal(120);
+                if (catalogPage != lastCatalogPage && state.library) {
+                    state.libraryDirection = Integer.compare(catalogPage, lastCatalogPage);
+                    catalog.reveal(180);
+                }
+                if (hasCards && (!hadCards || cardsPage != lastCardsPage) && !state.library) {
+                    state.cardsDirection = hadCards ? Integer.compare(cardsPage, lastCardsPage) : 0;
+                    cards.reveal(200);
+                }
+                if (weatherMode != lastWeather && !state.library) weather.reveal(200);
+                if (hasTrack && !hadTrack && !state.library) player.reveal(200);
+            }
+            lastFocus = selection;
+            lastCatalogPage = catalogPage;
+            lastCardsPage = cardsPage;
+            hadCards = hasCards;
+            lastWeather = weatherMode;
+            hadTrack = hasTrack;
+            state.tabPosition = tab.value;
+            state.tabFocus = tabFocus.value;
+            state.pageReveal = page.value;
+            state.focusReveal = focus.value;
+            state.libraryReveal = catalog.value;
+            state.cardsReveal = cards.value;
+            state.weatherReveal = weather.value;
+            state.playerReveal = player.value;
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            tab.snap(state.library ? 1 : 0);
+            tabFocus.snap(tabFocus.target);
+            page.snap(1);
+            focus.snap(1);
+            catalog.snap(1);
+            cards.snap(1);
+            weather.snap(1);
+            player.snap(1);
+            backdrop.snap(1);
+            homeScroll.snap(0);
+            super.onDetachedFromWindow();
+        }
+
+        @Override public void beginHomeViewport(float offset) {
+            canvas.save();
+            canvas.clipRect(0, 84, Ui.WIDTH, Ui.HEIGHT);
+            canvas.translate(0, -offset);
+        }
+
+        @Override public void endHomeViewport() {
+            canvas.restore();
+        }
+
+        @Override public void beginMotion(float left, float top, float right, float bottom,
+                                          float dx, float dy, float opacity) {
+            canvas.save();
+            canvas.translate(dx, dy);
+            if (opacity < 1) canvas.saveLayerAlpha(left, top, right, bottom, Math.round(255 * opacity));
+            else canvas.save();
+        }
+
+        @Override public void endMotion() {
+            canvas.restore();
+            canvas.restore();
+        }
+
         @Override protected void onDraw(Canvas c) {
             canvas = c;
             c.drawColor(Ui.theme(state.light));
@@ -1480,12 +1951,14 @@ public class MainActivity extends Activity {
             c.scale(s, s);
             iconMode = prefs().getString("icons", "lisos");
             state.originalIcons = "originales".equals(iconMode);
+            updateMotion();
             Ui.draw(this, state);
             if (state.posterLoading || state.iconLoading) animateLoading();
             c.restore();
         }
 
         @Override public boolean onKeyDown(int code, KeyEvent e) {
+            pendingProgramFocus = null;
             if (state.moving) {
                 int step = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
                 int to = state.col + step;
@@ -1500,41 +1973,54 @@ public class MainActivity extends Activity {
             }
             int row = state.row, col = state.col;
             if (code == KeyEvent.KEYCODE_BUTTON_Y) {
-                if (e.getRepeatCount() == 0) { drop(); openLibrary(); }
+                if (e.getRepeatCount() == 0) { drop(); openLibrary(false); }
                 return true;
             }
             if (code == KeyEvent.KEYCODE_MENU && !state.library) {
                 if (e.getRepeatCount() == 0) { drop(); handler.post(MainActivity.this::options); }
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
-                if (e.getRepeatCount() == 0) okDown = true;
-                else if (okDown && !state.library && !state.moving && row == 1 && col < state.apps.size()
-                        && e.getEventTime() - e.getDownTime() >= 500) {
-                    // Mantener OK sobre una app: empieza a moverla.
-                    state.moving = true;
-                    okDown = false;
-                    invalidate();
+            if (isConfirm(code)) {
+                if (e.getRepeatCount() == 0) {
+                    cancelConfirm();
+                    okDown = true;
+                    okDownTime = e.getDownTime();
+                    handler.postAtTime(holdConfirm, okDownTime + android.view.ViewConfiguration.getLongPressTimeout());
+                } else if (e.isLongPress()) {
+                    handler.removeCallbacks(holdConfirm);
+                    holdConfirm.run();
                 }
                 return true;
             }
             int dx = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
             int dy = code == KeyEvent.KEYCODE_DPAD_UP ? -1 : code == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : 0;
             if (dx == 0 && dy == 0) return super.onKeyDown(code, e);
+            cancelConfirm();
             Navigation.move(state, dx, dy);
+            if (dx != 0 && state.library && state.libraryTab == 0) {
+                showPage(false);
+                state.row = 0;
+                state.col = 0;
+            } else if (dx != 0 && !state.library && state.row == 0 && state.col == 1) {
+                openLibrary(true);
+                return true;
+            }
             logFocus();
             invalidate();
             return true;
         }
 
         @Override public boolean onKeyUp(int code, KeyEvent e) {
-            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
-                // En una entrada, mantener OK y soltar abre el cuadro para ponerle nombre.
-                if (okDown && state.library) libraryPress(e.getEventTime() - e.getDownTime() >= 500);
-                else if (okDown && state.row == 2 && state.col < inputIds.size()
-                        && e.getEventTime() - e.getDownTime() >= 500) renameInput(state.col);
-                else if (okDown) press();
-                okDown = false;
+            if (isConfirm(code)) {
+                boolean pressed = okDown && !e.isCanceled() && e.getDownTime() == okDownTime;
+                cancelConfirm();
+                if (pressed && state.library) {
+                    if (state.libraryTab < 0) libraryPress(false);
+                    else if (state.libraryTab == 1) {
+                        Navigation.move(state, 0, 1);
+                        invalidate();
+                    } else pressHeader(state.libraryTab);
+                } else if (pressed) press();
                 return true;
             }
             return super.onKeyUp(code, e);
@@ -1642,7 +2128,7 @@ public class MainActivity extends Activity {
                 matrix.setSaturation(0.18f);
                 paint.setColorFilter(new ColorMatrixColorFilter(matrix));
             }
-            canvas.drawBitmap(bitmap,null,box(x,y,width,height),paint);
+            canvas.drawBitmap(bitmap, null, box(x, y, width, height), paint);
             paint.setColorFilter(null);
             return true;
         }
@@ -1671,7 +2157,8 @@ public class MainActivity extends Activity {
                 return;
             }
             // Cada punto ocupa un número entero de píxeles, para que todos salgan iguales.
-            int dots = DOTS * Math.max(1, Math.round(size * screen / DOTS));
+            int grid = iconGrid(pkg);
+            int dots = grid * Math.max(1, Math.round(size * screen / grid));
             lastIcon = pkg;
             lastKey = iconKey(pkg, dots);
             Bitmap b = prepared(pkg, dots);
@@ -1756,7 +2243,7 @@ public class MainActivity extends Activity {
                     try {
                         Mono m = px < 0 ? null : mono(pkg);
                         if (px < 0) made = originalIcon(pkg);
-                        else if (m != null && px > 0) made = matrix(m, px);
+                        else if (m != null && px > 0) made = matrix(m, px, iconGrid(pkg));
                         else if (m != null) {
                             made = bitmap(m);
                             // Al reducirlo en pantalla, los niveles intermedios evitan los dientes de sierra.
@@ -1777,17 +2264,21 @@ public class MainActivity extends Activity {
             return null;
         }
 
-        /** La figura de la app en 44 x 44 puntos. Se dibuja una sola vez por app. */
-        private Bitmap matrix(Mono m, int px) {
-            if (px < DOTS) return null;
-            boolean[] on = m.dots(DOTS);
+        private int iconGrid(String pkg) {
+            // El nombre y la sonrisa de Prime Video tienen trazos finos.
+            return "com.amazon.amazonvideo.livingroom".equals(pkg) ? 44 : ICON_DOTS;
+        }
+
+        /** Convierte la silueta en una matriz de puntos. */
+        private Bitmap matrix(Mono m, int px, int grid) {
+            boolean[] on = m.dots(grid);
             Bitmap out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(out);
             Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
             dot.setColor(0xFFFFFFFF);
-            float cell = px / (float) DOTS;
+            float cell = px / (float) grid;
             for (int i = 0; i < on.length; i++)
-                if (on[i]) c.drawCircle((i % DOTS + 0.5f) * cell, (i / DOTS + 0.5f) * cell, cell * 0.45f, dot);
+                if (on[i]) c.drawCircle((i % grid + 0.5f) * cell, (i / grid + 0.5f) * cell, cell * 0.45f, dot);
             return out;
         }
     }

@@ -16,34 +16,39 @@ final class Navigation {
 
     static void move(Ui.State s, int dx, int dy) {
         if (s.library) {
-            s.index = libraryMove(s.index, s.catalog.size(), dx, dy);
+            if (s.libraryTab >= 0) {
+                if (dy > 0 && !s.catalog.isEmpty()) s.libraryTab = -1;
+                else s.libraryTab = Math.max(0, Math.min(Ui.columns(s, 0) - 1, s.libraryTab + dx));
+            } else if (dy < 0 && s.index % PAGE < COLS) {
+                s.libraryTab = 1;
+            } else {
+                s.index = libraryMove(s.index, s.catalog.size(), dx, dy);
+            }
             return;
         }
         int row = s.row, col = s.col;
-        boolean controls = Ui.columns(s, 3) > 0;
-        if (dy < 0) {
-            if (row == 1) {
-                if (controls) { row = 3; col = enterControls(s); }
-                else { row = 0; col = Ui.columns(s, 0) - 1; }
-            } else if (row == 3) { row = 0; col = Ui.columns(s, 0) - 1; }
-            else if ((row == 2) && !s.programs.isEmpty()) { row = 4; col = s.programIndex; }
-            else if (row == 2) { row = 1; col = s.lastApp; }
-            else if (row == 4) { row = 1; col = s.lastApp; }
-        } else if (dy > 0) {
-            if (row == 0) { row = 1; col = s.lastApp; }
-            else if (row == 3) { row = 1; col = s.lastApp; }
-            else if (row == 1 && !s.programs.isEmpty()) {
-                row = 4;
-                col = s.programIndex;
-            } else if (row == 1) {
-                if (!s.inputs.isEmpty()) { row = 2; col = Math.min(col, s.inputs.size() - 1); }
-            } else if (row == 4) {
-                if (!s.inputs.isEmpty()) { row = 2; col = Math.min(col, s.inputs.size() - 1); }
+        if (dy != 0) {
+            int[] order = {0, 3, 1, Ui.State.CONTINUE, Ui.State.FOR_YOU, 2};
+            int position = 0;
+            while (order[position] != row) position++;
+            // Desde el encabezado se entra en favoritos, igual que al bajar del reproductor.
+            if (row == 0 && dy > 0) position = 1;
+            for (int next = position + dy; next >= 0 && next < order.length; next += dy) {
+                int target = order[next];
+                if (Ui.columns(s, target) == 0) continue;
+                row = target;
+                if (row == 0) col = 0;
+                else if (row == 3) col = enterControls(s);
+                else if (row == 1) col = s.lastApp;
+                else if (Ui.State.mediaRow(row)) col = s.mediaIndex(row);
+                break;
             }
+        } else if (row == 0 && col == 0 && dx < 0) {
+            col = Ui.columns(s, 0) - 1;
         } else col += dx;
         s.row = row;
         s.col = Math.max(0, Math.min(col, Ui.columns(s, row) - 1));
-        if (row == 4) s.programIndex = s.col;
+        if (Ui.State.mediaRow(row)) s.setMediaIndex(row, s.col);
         if (row == 1) s.lastApp = s.col;
     }
 
