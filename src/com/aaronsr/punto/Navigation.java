@@ -1,7 +1,7 @@
 package com.aaronsr.punto;
 
 final class Navigation {
-    static final int COLS = 6, PAGE = 18;
+    static final int COLS = 7, ROWS = 4, PAGE = COLS * ROWS;
 
     static int libraryMove(int index, int count, int dx, int dy) {
         if (count == 0) return 0;

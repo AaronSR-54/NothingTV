@@ -200,8 +200,11 @@ public final class Ui {
                 + " DE " + months[c.get(Calendar.MONTH)];
     }
 
-    // Línea base común para la hora grande y la temperatura.
+    // Línea base y centro vertical comunes para la hora grande, la temperatura y el tiempo.
     private static final float HERO_BASELINE = 268;
+    private static final float HERO_CENTER = 206;
+    // El bloque del tiempo se sitúa ligeramente por debajo de la hora.
+    private static final float WEATHER_DROP = 8;
     private static final int WEATHER_LEFT = 922;
     private static final String[] SUN = {
         ".....#.....",".#...#...#.","..#.....#..","....###....","...#####...",
@@ -225,8 +228,8 @@ public final class Ui {
     private static void weather(G g, State s) {
         float x = 1084, width = WIDTH - 68 - x;
         float size = Math.min(80, 80 * width / g.measure(s.weather, 80, G.DOT));
-        g.text(fit(g, s.city, 22, G.DOT_BOLD, width), x, 184, 22, G.DOT_BOLD, GREY);
-        g.text(s.weather, x - 3, HERO_BASELINE, size, G.DOT, FG);
+        g.text(fit(g, s.city, 22, G.DOT_BOLD, width), x, 184 + WEATHER_DROP, 22, G.DOT_BOLD, GREY);
+        g.text(s.weather, x - 3, HERO_BASELINE + WEATHER_DROP, size, G.DOT, FG);
         int c = s.weatherCode;
         String[] icon = CLOUD, drops = null;
         if (c <= 1) icon = s.daylight ? SUN : MOON;
@@ -252,7 +255,7 @@ public final class Ui {
                     float wave = (float) (0.5 + 0.5 * Math.sin(phase));
                     ink = blend(BG, ink, 0.28f + 0.72f * wave);
                 }
-                g.circle(WEATHER_LEFT + i * 14, 212 + (j - 5) * 14, r, ink);
+                g.circle(WEATHER_LEFT + i * 14, HERO_CENTER + WEATHER_DROP + (j - 5) * 14, r, ink);
             }
         }
     }
@@ -267,7 +270,7 @@ public final class Ui {
                 int col = i + line.length()/2;
                 char pixel = col >= 0 && col < line.length() ? line.charAt(col) : '.';
                 float d = (float)Math.hypot(i, j - 5);
-                float x = 18 + (82 + i) * (34f/3), y = 220 + (j-5)*(34f/3);
+                float x = 18 + (82 + i) * (34f/3), y = HERO_CENTER + WEATHER_DROP + (j-5)*(34f/3);
                 if (pixel == '.') {
                     float fade = Math.max(0, 1-d/7);
                     if (fade > 0) g.circle(x,y,0.65f + 2.4f*fade,blend(BG,ART,fade*0.68f));
@@ -417,28 +420,31 @@ public final class Ui {
             boolean library = i == s.apps.size();
             String label = library ? "Biblioteca" : s.moving ? "‹ Mover ›" : s.labels.get(i);
             appTile(g, s, library ? null : s.apps.get(i), label, 68 + i * 137.3f,
-                    s.programs.isEmpty() && !s.suggestionsLoading ? 372 : 315, s.row == 1 && s.col == i, i);
+                    s.programs.isEmpty() && !s.suggestionsLoading ? 372 : 315, s.row == 1 && s.col == i, i, 108);
         }
     }
 
-    private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index) {
-        float size = 108;
+    private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index, float tile) {
+        float size = tile;
         if (f) { x -= 5; y -= 5; size += 10; }
         if (pkg == null) {
-            g.stroke(x, y, size, size, 24, f ? FG : DIM, 2, true);
+            g.stroke(x, y, size, size, size / 2, f ? FG : DIM, 2, true);
             for (int i = 0; i < 9; i++)
                 g.circle(x + size / 2 + (i % 3 - 1) * 18, y + size / 2 + (i / 3 - 1) * 18, 5, f ? FG : GREY);
         } else {
             int base = f ? FOCUS : CARD;
-            g.rect(x, y, size, size, 24, base);
+            g.rect(x, y, size, size, size / 2, base);
             if (s.originalIcons) g.icon(pkg, x, y, size, FG);
-            else g.icon(pkg, x + size / 2 - 44, y + size / 2 - 44, 88, FG);
+            else {
+                float inner = size * 88f / 108f;
+                g.icon(pkg, x + (size - inner) / 2, y + (size - inner) / 2, inner, FG);
+            }
             if (g.iconPending(pkg)) {
-                g.rect(x, y, size, size, 24, base);
-                skeletonDots(g, s, x, y, size, size, base, index);
+                g.rect(x, y, size, size, size / 2, base);
+                skeletonDots(g, s, x + size * .15f, y + size * .15f, size * .7f, size * .7f, base, index);
                 s.iconLoading = true;
             }
-            if (f) g.stroke(x, y, size, size, 24, FG, 2.5f, false);
+            if (f) g.stroke(x, y, size, size, size / 2, FG, 2.5f, false);
         }
         if (f) {
             label = fit(g, label, 14, G.SANS, 147);
@@ -483,8 +489,8 @@ public final class Ui {
         g.text((1 + start / Navigation.PAGE) + " / " + pages, 1160, 90, 24, G.DOT_BOLD, GREY);
         if (s.catalog.isEmpty()) g.text("Sin aplicaciones visibles", 68, 213, 24, G.SANS, FG);
         for (int i = start; i < Math.min(start + Navigation.PAGE, s.catalog.size()); i++) {
-            float x = 68 + (i - start) % Navigation.COLS * 204, y = 138 + (i - start) / Navigation.COLS * 171;
-            appTile(g, s, s.catalog.get(i), s.titles.get(i), x + 38, y + 2, i == s.index, i);
+            float x = 120 + (i - start) % Navigation.COLS * 168, y = 132 + (i - start) / Navigation.COLS * 132;
+            appTile(g, s, s.catalog.get(i), s.titles.get(i), x, y, i == s.index, i, 96);
         }
         g.text("OK   Abrir       ·       Mantén OK   Editar favoritos u ocultar       ·       Atrás   Volver", 68, 696, 18, G.SANS, GREY);
     }

@@ -945,7 +945,6 @@ public class MainActivity extends Activity {
         LinearLayout look = optionSection(content, "APARIENCIA");
         String iconMode = prefs().getString("icons", "lisos");
         String iconLabel = "puntos".equals(iconMode) ? "PUNTOS"
-                : "coloridos".equals(iconMode) ? "COLORIDOS"
                 : "originales".equals(iconMode) ? "ORIGINALES" : "LISOS";
         optionRow(look, "Iconos", "Estilo de los iconos de las apps", iconLabel, this::chooseIcons);
 
@@ -1237,11 +1236,11 @@ public class MainActivity extends Activity {
     }
 
     private void chooseIcons() {
-        String[] modes = {"lisos", "coloridos", "puntos", "originales"};
+        String[] modes = {"lisos", "puntos", "originales"};
         String current = prefs().getString("icons", "lisos");
-        int selected = java.util.Arrays.asList(modes).indexOf(current);
+        int selected = Math.max(0, java.util.Arrays.asList(modes).indexOf(current));
         new AlertDialog.Builder(this, dialogTheme()).setTitle("Iconos")
-                .setSingleChoiceItems(new String[]{"Lisos", "Coloridos", "Puntos", "Originales"}, selected, (dialog, i) -> {
+                .setSingleChoiceItems(new String[]{"Lisos", "Puntos", "Originales"}, selected, (dialog, i) -> {
                     dialog.dismiss();
                     if (i == selected) return;
                     prefs().edit().putString("icons", modes[i]).apply();
@@ -1425,51 +1424,6 @@ public class MainActivity extends Activity {
         int[] px = new int[w * h];
         Bitmap.createScaledBitmap(image, w, h, true).getPixels(px, 0, w, 0, 0, w, h);
         return Mono.from(px, w, h, false);
-    }
-
-    /** Dibujo propio a color: Android/data/com.aaronsr.punto/files/icons/<paquete>.color.png */
-    private Bitmap customColor(String pkg) {
-        File dir = getExternalFilesDir("icons");
-        if (dir == null) return null;
-        File file = new File(dir, pkg + ".color.png");
-        if (!file.isFile()) return null;
-        Bitmap image = BitmapFactory.decodeFile(file.getPath());
-        if (image == null) return null;
-        int w = image.getWidth(), h = image.getHeight();
-        int[] px = new int[w * h];
-        image.getPixels(px, 0, w, 0, 0, w, h);
-        int left = w, top = h, right = -1, bottom = -1;
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                if ((px[y * w + x] >>> 24) > 40) {
-                    left = Math.min(left, x);
-                    right = Math.max(right, x);
-                    top = Math.min(top, y);
-                    bottom = Math.max(bottom, y);
-                }
-        if (right < 0) return null;
-        int cw = right - left + 1, ch = bottom - top + 1;
-        int[] crop = new int[cw * ch];
-        for (int y = 0; y < ch; y++)
-            System.arraycopy(px, (y + top) * w + left, crop, y * cw, cw);
-        Bitmap result = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888);
-        result.setPixels(crop, 0, cw, 0, 0, cw, ch);
-        int max = Math.max(cw, ch);
-        if (max > 320) {
-            float k = 320f / max;
-            result = Bitmap.createScaledBitmap(result, Math.max(1, Math.round(cw * k)),
-                    Math.max(1, Math.round(ch * k)), true);
-        }
-        return result;
-    }
-
-    /** Icono del modo colorido: el icono real de la app con su propio fondo. */
-    private Bitmap coloredIcon(String pkg) throws Exception {
-        try {
-            Bitmap real = originalIcon(pkg);
-            if (real != null) return real;
-        } catch (Exception ignored) {}
-        return customColor(pkg);
     }
 
     private Mono shape(String pkg) {
@@ -1736,40 +1690,20 @@ public class MainActivity extends Activity {
 
         private void smooth(String pkg, float x, float y, float size, int color) {
             boolean original = state.originalIcons;
-            boolean colored = "coloridos".equals(iconMode);
-            Bitmap b = prepared(pkg, original ? -1 : colored ? -2 : 0);
+            Bitmap b = prepared(pkg, original ? -1 : 0);
             if (b == null) { placeholder(pkg,x,y,size,color); return; }
             if (original) {
-                fill(0xFFFFFFFF);
+                // El icono real, recortado en círculo.
                 paint.setFilterBitmap(true);
                 Path mask = new Path();
-                float radius = 24;
-                mask.addRoundRect(box(x, y, size, size), radius, radius, Path.Direction.CW);
+                mask.addCircle(x + size / 2, y + size / 2, size / 2, Path.Direction.CW);
                 canvas.save();
                 canvas.clipPath(mask);
                 canvas.drawBitmap(b, null, box(x, y, size, size), paint);
                 canvas.restore();
                 return;
             }
-            if (colored) {
-                // El icono real ocupa toda la tarjeta y usa su propio fondo.
-                float full = size >= 40 ? size * 108f / 88f : size;
-                float boxLeft = x + (size - full) / 2, boxTop = y + (size - full) / 2;
-                float k = Math.min(full / b.getWidth(), full / b.getHeight());
-                float w = b.getWidth() * k, h = b.getHeight() * k;
-                float left = boxLeft + (full - w) / 2, top = boxTop + (full - h) / 2;
-                Path mask = new Path();
-                float radius = Math.min(w, h) * 24f / 108f;
-                mask.addRoundRect(box(left, top, w, h), radius, radius, Path.Direction.CW);
-                canvas.save();
-                canvas.clipPath(mask);
-                fill(0xFFFFFFFF);
-                paint.setFilterBitmap(true);
-                canvas.drawBitmap(b, null, box(left, top, w, h), paint);
-                canvas.restore();
-                return;
-            }
-            // Figuras anchas y cuadradas pesan parecido dentro de la tarjeta.
+            // Figuras anchas y cuadradas pesan parecido dentro del círculo.
             float side = size * 0.68f;
             float k = (float) Math.min(Math.min(side * 1.2f / b.getWidth(), side / b.getHeight()),
                     Math.sqrt(side * side * 0.72f / (b.getWidth() * b.getHeight())));
@@ -1795,8 +1729,7 @@ public class MainActivity extends Activity {
                     Bitmap made = null;
                     try {
                         Mono m = px < 0 ? null : mono(pkg);
-                        if (px == -2) made = coloredIcon(pkg);
-                        else if (px < 0) made = originalIcon(pkg);
+                        if (px < 0) made = originalIcon(pkg);
                         else if (m != null && px > 0) made = matrix(m, px);
                         else if (m != null) {
                             made = bitmap(m);
