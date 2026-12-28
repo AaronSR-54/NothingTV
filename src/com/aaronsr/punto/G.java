@@ -13,6 +13,10 @@ public interface G {
     float measure(String s, float size, int font);
     /** Figura del icono de la app, de un solo color, centrada en el cuadro. */
     void icon(String pkg, float x, float y, float size, int color);
+    /** Figura lisa de la app, aunque el modo de iconos activo sea otro. */
+    default void plainIcon(String pkg, float x, float y, float size, int color) {
+        icon(pkg, x, y, size, color);
+    }
     /** El icono se está preparando en segundo plano. */
     default boolean iconPending(String pkg) { return false; }
     /** Carátula de lo que suena, en blanco y negro. No dibuja nada si no hay. */

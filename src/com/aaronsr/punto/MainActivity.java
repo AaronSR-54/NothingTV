@@ -1460,6 +1460,7 @@ public class MainActivity extends Activity {
         private Canvas canvas;
         private boolean okDown;
         private String iconMode = "lisos";
+        private String lastIcon, lastKey;
 
         Screen(Context c) {
             super(c);
@@ -1659,7 +1660,7 @@ public class MainActivity extends Activity {
         }
 
         @Override public boolean iconPending(String pkg) {
-            return pending.contains(pkg);
+            return pkg.equals(lastIcon) && pending.contains(lastKey);
         }
 
         @Override public void icon(String pkg, float x, float y, float size, int color) {
@@ -1669,7 +1670,10 @@ public class MainActivity extends Activity {
                 return;
             }
             // Cada punto ocupa un número entero de píxeles, para que todos salgan iguales.
-            Bitmap b = prepared(pkg, DOTS * Math.max(1, Math.round(size * screen / DOTS)));
+            int dots = DOTS * Math.max(1, Math.round(size * screen / DOTS));
+            lastIcon = pkg;
+            lastKey = iconKey(pkg, dots);
+            Bitmap b = prepared(pkg, dots);
             if (b == null) { placeholder(pkg,x,y,size,color); return; }
             fill(0xFFFFFFFF);
             paint.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
@@ -1678,6 +1682,14 @@ public class MainActivity extends Activity {
             float left = Math.round((x + (size - side) / 2) * screen) / screen;
             float top = Math.round((y + (size - side) / 2) * screen) / screen;
             canvas.drawBitmap(b, null, box(left, top, side, side), paint);
+        }
+
+        @Override public void plainIcon(String pkg, float x, float y, float size, int color) {
+            lastIcon = pkg;
+            lastKey = iconKey(pkg, 0);
+            Bitmap b = prepared(pkg, 0);
+            if (b == null) { placeholder(pkg,x,y,size,color); return; }
+            liso(b, x, y, size, color);
         }
 
         /** Figura lisa de un solo color, el estilo por defecto. */
@@ -1690,7 +1702,10 @@ public class MainActivity extends Activity {
 
         private void smooth(String pkg, float x, float y, float size, int color) {
             boolean original = state.originalIcons;
-            Bitmap b = prepared(pkg, original ? -1 : 0);
+            int px = original ? -1 : 0;
+            lastIcon = pkg;
+            lastKey = iconKey(pkg, px);
+            Bitmap b = prepared(pkg, px);
             if (b == null) { placeholder(pkg,x,y,size,color); return; }
             if (original) {
                 // El icono real, recortado en círculo.
@@ -1703,6 +1718,11 @@ public class MainActivity extends Activity {
                 canvas.restore();
                 return;
             }
+            liso(b, x, y, size, color);
+        }
+
+        /** Figura lisa de un solo color, centrada y sin recortar. */
+        private void liso(Bitmap b, float x, float y, float size, int color) {
             // Figuras anchas y cuadradas pesan parecido dentro del círculo.
             float side = size * 0.68f;
             float k = (float) Math.min(Math.min(side * 1.2f / b.getWidth(), side / b.getHeight()),
@@ -1716,13 +1736,18 @@ public class MainActivity extends Activity {
             paint.setColorFilter(null);
         }
 
+        private String iconKey(String pkg, int px) {
+            return px < 0 ? pkg + "|original" : px == 0 ? pkg + "|liso" : pkg + "|puntos|" + px;
+        }
+
         /**
          * El icono listo para dibujar; px mayor que 0 lo pide en matriz de puntos.
          * Devuelve null mientras se prepara en segundo plano.
          */
         private Bitmap prepared(final String pkg, final int px) {
-            Bitmap b = icons.get(pkg);
-            if (b != null || icons.containsKey(pkg) || !pending.add(pkg)) return b;
+            final String key = iconKey(pkg, px);
+            Bitmap b = icons.get(key);
+            if (b != null || icons.containsKey(key) || !pending.add(key)) return b;
             final int asked = generation;
             worker.execute(new Runnable() {
                 @Override public void run() {
@@ -1741,8 +1766,8 @@ public class MainActivity extends Activity {
                     handler.post(new Runnable() {
                         @Override public void run() {
                             if (asked != generation) return;
-                            pending.remove(pkg);
-                            icons.put(pkg, result);
+                            pending.remove(key);
+                            icons.put(key, result);
                             invalidate();
                         }
                     });

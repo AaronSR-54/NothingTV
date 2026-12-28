@@ -371,14 +371,14 @@ public final class Ui {
                 if (g.posterPending(p)) {
                     s.posterLoading = true;
                     skeletonDots(g, s, x, 488, 232, 124, selected ? FOCUS : CARD, i);
-                } else g.icon(p.pkg,x+94,498,44,FG);
+                } else g.plainIcon(p.pkg,x+94,498,44,FG);
             }
             // La fuente se reconoce por su marca, como los iconos de la fila de Inicio.
             // El doble fondo oscuro mantiene legible el icono sin tapar demasiado el cartel.
             float badgeX = x + 8;
             g.rect(badgeX,494,36,32,16,0x550B0B0C);
             g.rect(badgeX+2,496,32,28,14,0x660B0B0C);
-            g.icon(p.pkg,badgeX+6,498,24,0xFFF4F4F4);
+            g.plainIcon(p.pkg,badgeX+6,498,24,0xFFF4F4F4);
             if (selected) g.text(fit(g,p.title,16,G.SANS,204),x+14,594,16,G.SANS,0xFFF4F4F4);
             if (poster && p.progress > 0) {
                 for (int d=0; d<48; d++)
