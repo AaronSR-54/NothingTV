@@ -200,6 +200,8 @@ public final class Ui {
                 + " DE " + months[c.get(Calendar.MONTH)];
     }
 
+    // Línea base común para la hora grande y la temperatura.
+    private static final float HERO_BASELINE = 268;
     private static final int WEATHER_LEFT = 922;
     private static final String[] SUN = {
         ".....#.....",".#...#...#.","..#.....#..","....###....","...#####...",
@@ -224,7 +226,7 @@ public final class Ui {
         float x = 1084, width = WIDTH - 68 - x;
         float size = Math.min(80, 80 * width / g.measure(s.weather, 80, G.DOT));
         g.text(fit(g, s.city, 22, G.DOT_BOLD, width), x, 184, 22, G.DOT_BOLD, GREY);
-        g.text(s.weather, x - 3, 262, size, G.DOT, FG);
+        g.text(s.weather, x - 3, HERO_BASELINE, size, G.DOT, FG);
         int c = s.weatherCode;
         String[] icon = CLOUD, drops = null;
         if (c <= 1) icon = s.daylight ? SUN : MOON;
@@ -302,7 +304,7 @@ public final class Ui {
 
     private static void clock(G g, State s) {
         g.text(s.date, 68, 124, 22, G.DOT_BOLD, GREY);
-        g.text(s.time, 62, 268, 176, G.DOT, FG);
+        g.text(s.time, 62, HERO_BASELINE, 176, G.DOT, FG);
         g.text(s.ampm, 62 + g.measure(s.time, 176, G.DOT) + 16, 268, 40, G.DOT_BOLD, GREY);
     }
 
