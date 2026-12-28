@@ -19,6 +19,6 @@ if [[ ! -f .local.jks ]]; then
     openssl rand -hex 20 > .local.pass
     keytool -genkeypair -keystore .local.jks -storepass:file .local.pass -alias punto -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Punto
 fi
-"$bt/apksigner" sign --ks .local.jks --ks-pass file:.local.pass --out out/PuntoTV.apk "$tmp/aligned.apk"
-"$bt/apksigner" verify --verbose out/PuntoTV.apk
-"$bt/aapt" dump badging out/PuntoTV.apk | grep -E 'package:|sdkVersion|targetSdk|leanback-launchable'
+"$bt/apksigner" sign --ks .local.jks --ks-pass file:.local.pass --out out/NothingTV.apk "$tmp/aligned.apk"
+"$bt/apksigner" verify --verbose out/NothingTV.apk
+"$bt/aapt" dump badging out/NothingTV.apk | grep -E 'package:|sdkVersion|targetSdk|leanback-launchable'
