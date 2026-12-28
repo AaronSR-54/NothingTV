@@ -41,6 +41,8 @@ Para futuras publicaciones, incrementa `versionCode` y `versionName` en `Android
 
 ## Procedencia
 
+El código y los recursos originales de NothingTV se distribuyen bajo MIT; consulta [LICENSE](LICENSE). Los componentes heredados conservan sus avisos y licencias propios: CleanYourTV y Everything OS, MIT; Doto, OFL 1.1; y los iconos de Simple Icons, CC0 según `icons/LICENSE.md`. Las marcas e iconos de terceros no quedan licenciados por este archivo.
+
 - [CleanYourTV](https://github.com/Gathin23/cleanyourtv), licencia MIT de Gathin. Se adapta Order.java para persistir favoritos de forma atómica. Se implementan la biblioteca, la ocultación local y la recuperación del foco a partir del comportamiento de MainActivity.java. Se excluyen las herramientas de limpieza y sustitución del launcher.
 - [Everything OS](https://github.com/DavidRedz10/dot-tv-launcher), licencia MIT del repositorio con aviso de Ansub Khan. Se adaptan Ui, G, MainActivity, Mono, Media, Dream, SleepAdmin, el manifiesto y la vista previa. Se excluye HomeButton y la configuración externa por intents. Doto 700 y 900 se distribuyen sin modificar con OFL 1.1.
 - Los textos completos de licencias y atribuciones están en assets/ y dentro del APK. No se incluye Outfit.
