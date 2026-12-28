@@ -1,4 +1,4 @@
-package com.aaronsr.punto;
+package com.aaronsr.nothingtv;
 import java.util.*;
 
 public class NavigationTest {
@@ -33,7 +33,12 @@ public class NavigationTest {
             }
             assert reached.stream().map(n -> n/10).distinct().count() == count;
             s.row = 1; s.col = s.lastApp = apps;
+            boolean controls = Ui.columns(s, 3) > 0;
             Navigation.move(s, 0, -1);
+            if (controls) {
+                assert s.row == 3;
+                Navigation.move(s, 0, -1);
+            }
             assert s.row == 0 && s.col == (s.timer == null ? 2 : 3);
             Navigation.move(s, 0, 1);
             assert s.row == 1 && s.col == apps;

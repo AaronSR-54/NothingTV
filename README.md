@@ -1,6 +1,6 @@
 # NothingTV
 
-Launcher en Java para Android TV 8 o posterior. El paquete `com.aaronsr.punto` se abre desde Aplicaciones y puede elegirse como inicio del sistema. En televisores que priorizan Google TV, activa «Inicio automático de NothingTV» en Ajustes → Accesibilidad. El servicio abre NothingTV al arrancar y cuando aparece la pantalla de inicio de Google TV. Solo escucha cambios de ventana de Google TV y no solicita acceso al contenido de las ventanas. Para detener la redirección, desactiva el servicio en el mismo menú.
+Launcher en Java para Android TV 8 o posterior. El paquete `com.aaronsr.nothingtv` se abre desde Aplicaciones y puede elegirse como inicio del sistema. En televisores que priorizan Google TV, activa «Inicio automático de NothingTV» en Ajustes → Accesibilidad. El servicio abre NothingTV al arrancar y cuando aparece la pantalla de inicio de Google TV. Solo escucha cambios de ventana de Google TV y no solicita acceso al contenido de las ventanas. Para detener la redirección, desactiva el servicio en el mismo menú.
 
 NothingTV es un proyecto independiente; no está afiliado, patrocinado ni aprobado por Nothing Technology Limited, Google, Amazon, Netflix ni los demás titulares de marcas mencionados. Los nombres e iconos de apps se usan para identificarlas. Las marcas y sus derechos siguen perteneciendo a sus titulares.
 

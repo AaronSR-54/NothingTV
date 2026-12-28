@@ -1,4 +1,4 @@
-package com.aaronsr.punto;
+package com.aaronsr.nothingtv;
 
 import android.app.Activity;
 import android.app.AlarmManager;
@@ -104,7 +104,7 @@ public class MainActivity extends Activity {
     private Bitmap cover;
     private final Map<String,String> names = new HashMap<>();
     private static final String RELEASE_API = "https://api.github.com/repos/AaronSR-54/NothingTV/releases/latest";
-    private static final String INSTALL_STATUS_ACTION = "com.aaronsr.punto.INSTALL_STATUS";
+    private static final String INSTALL_STATUS_ACTION = "com.aaronsr.nothingtv.INSTALL_STATUS";
     private static final List<String> DEFAULTS = Arrays.asList("com.google.android.youtube.tv",
             "com.netflix.ninja", "com.amazon.amazonvideo.livingroom", "com.disney.disneyplus",
             "com.spotify.tv.android", "com.wbd.stream");
@@ -433,7 +433,7 @@ public class MainActivity extends Activity {
     }
 
     private PendingIntent sleepAlarm(int i) {
-        return PendingIntent.getBroadcast(this, 0, new Intent(this, SleepAdmin.class).setAction("com.aaronsr.punto.SLEEP"), i | PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
+        return PendingIntent.getBroadcast(this, 0, new Intent(this, SleepAdmin.class).setAction("com.aaronsr.nothingtv.SLEEP"), i | PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private DevicePolicyManager policy() {
@@ -714,7 +714,7 @@ public class MainActivity extends Activity {
     /** La carátula en gris, redondeada y al tamaño con que se ve, para no guardar la original. */
     private Bitmap thumbnail(Bitmap art) {
         DisplayMetrics m = getResources().getDisplayMetrics();
-        int side = Math.max(1, Math.round(72 * Math.min(m.widthPixels / (float) Ui.WIDTH,
+        int side = Math.max(1, Math.round(96 * Math.min(m.widthPixels / (float) Ui.WIDTH,
                 m.heightPixels / (float) Ui.HEIGHT)));
         Bitmap out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -729,8 +729,8 @@ public class MainActivity extends Activity {
         fit.postTranslate((side - art.getWidth() * scale) / 2, (side - art.getHeight() * scale) / 2);
         ink.setLocalMatrix(fit);
         paint.setShader(ink);
-        // El mismo radio del recuadro donde va: 14 de 72.
-        float radius = side * 14f / 72;
+        // El mismo radio del recuadro donde va: 18 de 96.
+        float radius = side * 18f / 96;
         new Canvas(out).drawRoundRect(new RectF(0, 0, side, side), radius, radius, paint);
         return out;
     }
@@ -1145,8 +1145,9 @@ public class MainActivity extends Activity {
                 fileIn.close();
                 sessionOut.close();
                 Intent statusIntent = new Intent(this, UpdateInstallReceiver.class).setAction(INSTALL_STATUS_ACTION);
+                // PackageInstaller añade el estado y la acción de confirmación al Intent.
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-                if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+                if (android.os.Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
                 PendingIntent callback = PendingIntent.getBroadcast(this, sessionId, statusIntent, flags);
                 session.commit(callback.getIntentSender());
                 session.close();
@@ -1411,7 +1412,7 @@ public class MainActivity extends Activity {
         return app + "-" + own + "-" + (dir == null ? 0 : new File(dir, pkg + ".png").lastModified());
     }
 
-    /** Dibujo propio: Android/data/com.aaronsr.punto/files/icons/<paquete>.png */
+    /** Dibujo propio: Android/data/com.aaronsr.nothingtv/files/icons/<paquete>.png */
     private Mono custom(String pkg) {
         File dir = getExternalFilesDir("icons");
         if (dir == null) return null;

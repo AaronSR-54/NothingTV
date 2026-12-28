@@ -1,4 +1,4 @@
-package com.aaronsr.punto;
+package com.aaronsr.nothingtv;
 
 /** Lo mínimo que la interfaz necesita para dibujarse: Android en el TV, Java2D en la vista previa. */
 public interface G {

@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 umask 077
 ./connect.sh "$@"
 tv=$(cat device/serial)
-pkg=com.aaronsr.punto
+pkg=com.aaronsr.nothingtv
 adbtv() { adb -s "$tv" "$@"; }
 adb connect "$tv"
 model=$(adbtv shell getprop ro.product.model | tr -d '\r')
@@ -32,7 +32,7 @@ trap 'collect || true' EXIT
 adbtv shell am start -W -S -n "$pkg/.MainActivity" | tee "$log/launch.txt"
 sleep 2
 foreground() {
-    adbtv shell dumpsys window | grep -E 'mCurrentFocus=.*com\.aaronsr\.punto/.*MainActivity' > /dev/null ||
+    adbtv shell dumpsys window | awk -v component="$pkg/" '/mCurrentFocus=/ { if (index($0, component) && index($0, "MainActivity")) found=1 } END { exit !found }' ||
         { echo "NothingTV no tiene el foco. Prueba detenida."; exit 1; }
 }
 shot() {

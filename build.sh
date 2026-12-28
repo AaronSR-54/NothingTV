@@ -8,8 +8,8 @@ mkdir -p out
 tmp=$(mktemp -d out/tmp.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/dex"
-javac --release 8 -encoding UTF-8 -cp "$jar" -d "$tmp/classes" src/com/aaronsr/punto/*.java
-"$bt/d8" --min-api 26 --lib "$jar" --output "$tmp/dex" "$tmp"/classes/com/aaronsr/punto/*.class
+javac --release 8 -encoding UTF-8 -cp "$jar" -d "$tmp/classes" src/com/aaronsr/nothingtv/*.java
+"$bt/d8" --min-api 26 --lib "$jar" --output "$tmp/dex" "$tmp"/classes/com/aaronsr/nothingtv/*.class
 "$bt/aapt2" compile --dir res -o "$tmp/res.zip"
 "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -A assets -o "$tmp/app.apk" "$tmp/res.zip"
 (cd "$tmp/dex" && zip -q ../app.apk classes.dex)

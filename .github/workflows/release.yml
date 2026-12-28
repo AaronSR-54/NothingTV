@@ -50,6 +50,10 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging out/NothingTV.apk | grep -q "^package: name='com.aaronsr.nothingtv' " || {
+            echo 'El APK no usa el paquete com.aaronsr.nothingtv.' >&2
+            exit 1
+          }
           expected="${RELEASE_TAG#v}"
           actual=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging out/NothingTV.apk | sed -n "s/.*versionName='\\([^']*\\)'.*/\\1/p")
           test "$actual" = "$expected" || {

@@ -1,4 +1,4 @@
-package com.aaronsr.punto;
+package com.aaronsr.nothingtv;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;

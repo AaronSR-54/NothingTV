@@ -1,4 +1,4 @@
-package com.aaronsr.punto;
+package com.aaronsr.nothingtv;
 
 final class Navigation {
     static final int COLS = 7, ROWS = 4, PAGE = COLS * ROWS;
@@ -20,32 +20,35 @@ final class Navigation {
             return;
         }
         int row = s.row, col = s.col;
+        boolean controls = Ui.columns(s, 3) > 0;
         if (dy < 0) {
-            if ((row == 2 || row == 3) && !s.programs.isEmpty()) {
-                col = s.programIndex;
-                row = 4;
-            } else if (row > 1) { row = 1; col = s.lastApp; }
-            else if (row == 1) { row = 0; col = Ui.columns(s, 0) - 1; }
+            if (row == 1) {
+                if (controls) { row = 3; col = enterControls(s); }
+                else { row = 0; col = Ui.columns(s, 0) - 1; }
+            } else if (row == 3) { row = 0; col = Ui.columns(s, 0) - 1; }
+            else if ((row == 2) && !s.programs.isEmpty()) { row = 4; col = s.programIndex; }
+            else if (row == 2) { row = 1; col = s.lastApp; }
+            else if (row == 4) { row = 1; col = s.lastApp; }
         } else if (dy > 0) {
             if (row == 0) { row = 1; col = s.lastApp; }
+            else if (row == 3) { row = 1; col = s.lastApp; }
             else if (row == 1 && !s.programs.isEmpty()) {
                 row = 4;
                 col = s.programIndex;
-            } else if (row == 1 || row == 4) {
-                if (row == 4 && s.inputs.isEmpty() && Ui.columns(s,3) == 0) return;
-                if (row == 4) col = col % 5 * 2 + 1;
-                if (Ui.columns(s, 3) > 0 && (s.inputs.isEmpty() || col >= 5)) row = 3;
-                else if (!s.inputs.isEmpty()) row = 2;
-                if (row == 3) col = (s.controls & 3) == 3 ? 1 : 0;
+            } else if (row == 1) {
+                if (!s.inputs.isEmpty()) { row = 2; col = Math.min(col, s.inputs.size() - 1); }
+            } else if (row == 4) {
+                if (!s.inputs.isEmpty()) { row = 2; col = Math.min(col, s.inputs.size() - 1); }
             }
-        } else if (dx < 0 && row == 3 && col == 0 && !s.inputs.isEmpty()) {
-            row = 2; col = s.inputs.size() - 1;
-        } else if (dx > 0 && Ui.columns(s, 3) > 0 && row == 2 && col == s.inputs.size() - 1) {
-            row = 3; col = 0;
         } else col += dx;
         s.row = row;
         s.col = Math.max(0, Math.min(col, Ui.columns(s, row) - 1));
         if (row == 4) s.programIndex = s.col;
         if (row == 1) s.lastApp = s.col;
+    }
+
+    /** Al entrar en el reproductor, enfoca pausa/reanudar si está disponible. */
+    private static int enterControls(Ui.State s) {
+        return (s.controls & 3) == 3 ? 1 : 0;
     }
 }
