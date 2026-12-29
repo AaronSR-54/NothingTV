@@ -35,6 +35,9 @@ jobs:
       - name: Instalar el conversor de iconos
         run: sudo apt-get install -y librsvg2-bin
 
+      - name: Probar navegación y dibujo antes de firmar
+        run: PUNTO_SDK="$ANDROID_HOME" ./test.sh
+
       - name: Restaurar la clave privada de firma
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.NOTHINGTV_KEYSTORE_BASE64 }}

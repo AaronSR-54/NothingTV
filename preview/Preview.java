@@ -56,7 +56,7 @@ public class Preview implements G {
         g.scale(1920.0 / Ui.WIDTH, 1080.0 / Ui.HEIGHT);
         Preview p = new Preview(g);
         Ui.State s = new Ui.State();
-        s.deviceName = "THOMSON 240G"; s.time = "20:45"; s.ampm = ""; s.date = "LUNES 28 DE DICIEMBRE";
+        s.time = "20:45"; s.ampm = ""; s.date = "LUNES 28 DE DICIEMBRE";
         s.city = "BÉTERA"; s.weather = "19°C"; s.daylight = false; s.network = "Casa"; s.accessories.add(new Ui.Accessory("Auriculares", 1, 80));
         s.track = "Canción de ejemplo"; s.artist = "Artista de ejemplo"; s.playing = true;
         s.progress = .42f; s.source = "Spotify";

@@ -46,7 +46,7 @@ public final class Ui {
         }
 
         boolean twoMediaRows() { return !resumed.isEmpty() && !programs.isEmpty(); }
-        public String deviceName = "TV", time = "8:45", ampm = "PM", date = "JUEVES 17 DE DICIEMBRE", weather = "", city = "",
+        public String time = "8:45", ampm = "PM", date = "JUEVES 17 DE DICIEMBRE", weather = "", city = "",
                 network = "Sin red";
         public List<String> apps = new ArrayList<String>(), labels = new ArrayList<String>();
         /** fila 0: botones de arriba; 1: favoritos y añadir; 2: entradas HDMI; 3: reproductor. */
@@ -57,13 +57,22 @@ public final class Ui {
         public float tabPosition = Float.NaN, tabFocus = Float.NaN;
         public float pageReveal = 1, pageDirection, libraryReveal = 1, libraryDirection;
         public float cardsReveal = 1, cardsDirection, weatherReveal = 1, playerReveal = 1;
-        public float focusReveal = 1, homeOffset;
-        static final int NEUTRAL = 0, MATRIX = 1, FLOATING = 2, FOCUS_HALO = 3, WEATHER_HALO = 4;
-        public int background;
-        public float haloX, haloStrength;
+        public float focusReveal = 1, homeOffset, launchPress;
+        final Solar solar = new Solar();
+        public boolean dynamicBackground;
+        public float haloX, haloY, haloStrength;
+        long haloTime = -1;
         public String previousFavorite;
         public float favoriteTint = 1;
+        public long ambientMs = -1;
+        String previousTime;
+        final int[][] minuteDots = new int[10][];
+        public float minuteReveal = 1;
+        public int clockStyle;
         public int weatherCode;
+        boolean forecastPage;
+        int page() { return forecastPage ? 2 : library ? 1 : 0; }
+        int headerColumn() { return page() != 0 ? libraryTab : row == 0 ? col : -1; }
         public List<String> catalog = new ArrayList<>(), titles = new ArrayList<>();
         /** "Auto", "Claro" u "Oscuro". */
         public String themeMode = "Auto";
@@ -105,34 +114,87 @@ public final class Ui {
     }
 
     public static int columns(State s, int row) {
-        return State.mediaRow(row) ? s.media(row).size() : row == 0 ? (s.timer == null ? 5 : 6) : row == 1 ? s.apps.size() + 1 : row == 2 ? s.inputs.size() : s.track == null ? 0 : Integer.bitCount(s.controls);
+        return State.mediaRow(row) ? s.media(row).size() : row == 0 ? (s.timer == null ? 6 : 7) : row == 1 ? s.apps.size() + 1 : row == 2 ? s.inputs.size() : s.track == null ? 0 : Integer.bitCount(s.controls);
+    }
+
+    /** Posición solar aproximada para la iluminación. Se actualiza una vez por minuto. */
+    static final class Solar {
+        float x, y;
+        int tint, secondary;
+
+        void update(Calendar now, double latitude, double longitude) {
+            double minutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
+            double elevation, hour;
+            if (Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180) {
+                double utc = minutes - (now.get(Calendar.ZONE_OFFSET) + now.get(Calendar.DST_OFFSET)) / 60000d;
+                double year = 2 * Math.PI * (now.get(Calendar.DAY_OF_YEAR) - 1 + (utc - 720) / 1440)
+                        / now.getActualMaximum(Calendar.DAY_OF_YEAR);
+                double correction = 229.18 * (.000075 + .001868*Math.cos(year) - .032077*Math.sin(year)
+                        - .014615*Math.cos(2*year) - .040849*Math.sin(2*year));
+                double decl = .006918 - .399912*Math.cos(year) + .070257*Math.sin(year)
+                        - .006758*Math.cos(2*year) + .000907*Math.sin(2*year)
+                        - .002697*Math.cos(3*year) + .00148*Math.sin(3*year);
+                hour = (utc + longitude * 4 + correction - 720) * Math.PI / 720;
+                double lat = Math.toRadians(latitude);
+                elevation = Math.toDegrees(Math.asin(Math.sin(lat)*Math.sin(decl)
+                        + Math.cos(lat)*Math.cos(decl)*Math.cos(hour)));
+            } else {
+                hour = (minutes - 780) * Math.PI / 720;
+                elevation = 45 * Math.cos(hour);
+            }
+            float side = (float)Math.sin(hour);
+            x = 672 + 355 * side;
+            y = 235 - 108 * smooth(-6, 48, elevation);
+            int warm = blend(0xFFFFB477, 0xFFF36849, (side + 1) / 2);
+            int night = blend(0xFF666982, 0xFF678AD0, smooth(-40, -10, elevation));
+            float dawn = smooth(-10, 0, elevation), day = smooth(1, 26, elevation);
+            tint = blend(blend(night, warm, dawn), 0xFF99B5BF, day);
+            int horizon = blend(0xFFE89FAF, 0xFFFFB15A, (side + 1) / 2);
+            secondary = blend(blend(0xFF9785BE, horizon, dawn), 0xFFFFE2BC, day);
+        }
+
+        private static float smooth(double start, double end, double value) {
+            float t = (float)Math.max(0, Math.min(1, (value - start) / (end - start)));
+            return t*t*(3-2*t);
+        }
     }
 
     public static void draw(G g, State s) {
         theme(s.light);
         s.posterLoading = false;
         s.iconLoading = false;
-        g.rect(0, 0, WIDTH, HEIGHT, 0, BG);
-        if (s.library) {
-            g.grid(18, 16, 34, 1.6f, DOTS);
-        } else {
-            g.homeLighting(s.light);
-            if (s.background == State.NEUTRAL) g.ambientBackdrop(suggestionTop(s, s.row) - homeScrollTarget(s));
-            g.homeGrid(18, 16, 34, 1.6f, DOTS, s.light);
-            if (s.background == State.MATRIX) g.matrixPulse(s.light);
-            else if (s.background == State.FLOATING || (s.background == State.FOCUS_HALO && s.haloStrength > 0)
-                    || (s.background == State.WEATHER_HALO && !s.weather.isEmpty())) {
-                g.matrixHalo(s.background, s.light, s.haloX, favoritesTop(s) + 32, s.haloStrength,
-                        weatherTint(s), s.homeOffset);
+        g.homeLighting(s.light);
+        if (s.page() == 0 && !s.dynamicBackground) g.ambientBackdrop(suggestionTop(s, s.row) - homeScrollTarget(s));
+        g.homeGrid(18, 16, 34, 1.6f, DOTS, s.light);
+        if (s.dynamicBackground) {
+            // Solo la matriz responde al foco. La luz ambiental tiene su propio recorrido.
+            g.ambientLights(s.light, s.haloTime, s.solar.tint, s.solar.secondary);
+            float x = s.solar.x, y = s.solar.y;
+            if (s.haloTime >= 0) {
+                double phase = (s.haloTime % 44000) * (2 * Math.PI / 44000);
+                x = WIDTH / 2f + .18f * (x - WIDTH / 2f) + 455 * (float)Math.sin(phase);
+                y = 236 + .55f * (y - 180) + 99 * (float)Math.sin(2 * phase + .6);
             }
+            float f = s.haloStrength;
+            g.solarHalo(s.light, x + (s.haloX - x) * f, y + (s.haloY - y) * f,
+                    s.solar.tint, s.page() != 0 ? 0 : s.homeOffset, f);
+        }
+        float libraryAmount = Float.isNaN(s.tabPosition) ? (s.library ? 1 : 0) : 1 - Math.abs(1 - s.tabPosition);
+        if (libraryAmount > 0) {
+            g.rect(0, 0, WIDTH, HEIGHT, 0, (Math.round(42 * libraryAmount) << 24) | (BG & 0xFFFFFF));
         }
         header(g, s);
-        g.beginMotion(0, 84, WIDTH, HEIGHT, 22 * s.pageDirection * (1 - s.pageReveal),
-                0, .35f + .65f * s.pageReveal);
-        if (s.library) {
+        g.beginMotion(0, 84, WIDTH, HEIGHT, 42 * s.pageDirection * (1 - s.pageReveal),
+                0, .15f + .85f * s.pageReveal);
+        if (s.forecastPage) {
+            g.drawForecast();
+        } else if (s.library) {
             g.beginMotion(0, 84, WIDTH, HEIGHT, 18 * s.libraryDirection * (1 - s.libraryReveal),
                     0, .55f + .45f * s.libraryReveal);
-            library(g, s);
+            if (g.beginRows()) {
+                library(g, s);
+                g.endRows();
+            }
             g.endMotion();
         } else {
             g.beginHomeViewport(s.homeOffset);
@@ -147,10 +209,13 @@ public final class Ui {
                 player(g, s);
                 g.endMotion();
             }
-            apps(g, s);
-            suggestions(g, s, State.CONTINUE);
-            suggestions(g, s, State.FOR_YOU);
-            inputs(g, s);
+            if (g.beginRows()) {
+                apps(g, s);
+                suggestions(g, s, State.CONTINUE);
+                suggestions(g, s, State.FOR_YOU);
+                inputs(g, s);
+                g.endRows();
+            }
             g.endHomeViewport();
         }
         g.endMotion();
@@ -160,8 +225,8 @@ public final class Ui {
 
         // Botones, de derecha a izquierda: ajustes, opciones, tema y apagado (si el TV lo permite).
         int first = s.timer == null ? 1 : 0;
-        int column = s.library ? s.libraryTab : s.row == 0 ? s.col : -1;
-        int focused = column >= 2 ? column - 2 + first : -1;
+        int column = s.headerColumn();
+        int focused = column >= 3 ? column - 3 + first : -1;
         float x = WIDTH - 102;
         symbol(g, x + 17, 4, focused == 3);
         x = pill(g, "Opciones", x - 10, focused == 2);
@@ -201,17 +266,18 @@ public final class Ui {
         String home = "Inicio";
         String apps = "Aplicaciones";
         float width = Math.max(g.measure(home, fontSize, G.SANS), g.measure(apps, fontSize, G.SANS)) + 32;
-        float position = Float.isNaN(s.tabPosition) ? (s.library ? 1 : 0) : s.tabPosition;
-        int column = s.library ? s.libraryTab : s.row == 0 ? s.col : -1;
-        boolean focused = column == 0 || column == 1;
+        float position = Float.isNaN(s.tabPosition) ? s.page() : s.tabPosition;
+        int column = s.headerColumn();
+        boolean focused = column >= 0 && column < 3;
         int track = blend(BG, CARD, .7f);
         float emphasis = Float.isNaN(s.tabFocus) ? (focused ? 1 : 0) : s.tabFocus;
         int indicator = blend(track, FG, .15f + .85f * emphasis);
         int activeInk = blend(FG, BG, emphasis);
-        g.rect(x, y, width * 2, height, 19, track);
+        g.rect(x, y, width * 3, height, 19, track);
         g.rect(x + width * position + 3, 47, width - 6, 32, 16, indicator);
         tab(g, home, x, width, fontSize, position < .5f ? activeInk : GREY);
-        tab(g, apps, x + width, width, fontSize, position >= .5f ? activeInk : GREY);
+        tab(g, apps, x + width, width, fontSize, position >= .5f && position < 1.5f ? activeInk : GREY);
+        tab(g, "Tiempo", x + width * 2, width, fontSize, position >= 1.5f ? activeInk : GREY);
     }
 
     private static void tab(G g, String title, float x, float width, int fontSize, int ink) {
@@ -286,9 +352,7 @@ public final class Ui {
 
     // Línea base y centro vertical comunes para la hora grande, la temperatura y el tiempo.
     private static final float HERO_BASELINE = 268;
-    private static final float HERO_CENTER = 206;
-    // El bloque del tiempo se sitúa ligeramente por debajo de la hora.
-    private static final float WEATHER_DROP = 8;
+    static final float HERO_CENTER = 206;
     private static final int WEATHER_LEFT = 922;
     private static final String[] SUN = {
         ".....#.....",".#...#...#.","..#.....#..","....###....","...#####...",
@@ -311,37 +375,40 @@ public final class Ui {
 
     private static void weather(G g, State s) {
         float x = 1084, width = WIDTH - 68 - x;
-        float size = Math.min(80, 80 * width / g.measure(s.weather, 80, G.DOT));
-        g.text(fit(g, s.city, 22, G.DOT_BOLD, width), x, 184 + WEATHER_DROP, 22, G.DOT_BOLD, GREY);
-        g.text(s.weather, x - 3, HERO_BASELINE + WEATHER_DROP, size, G.DOT, FG);
-        int c = s.weatherCode;
+        float naturalWidth = s.clockStyle == 0 ? g.measure(s.weather, 80, G.DOT)
+                : g.displayWidth(s.weather, s.clockStyle, 56);
+        float size = 80 * Math.min(1, width / naturalWidth);
+        // La altura visible de los dígitos de puntos es el 70 % del cuerpo.
+        float digitsHeight = .7f * size;
+        float cityHeight = .7f * 22;
+        float gap = 20;
+        float temperatureBaseline = HERO_CENTER + (cityHeight + gap + digitsHeight) / 2;
+        float cityBaseline = temperatureBaseline - digitsHeight - gap;
+        g.text(fit(g, s.city, 22, G.DOT_BOLD, width), x, cityBaseline, 22, G.DOT_BOLD, GREY);
+        if (s.clockStyle == 0) g.text(s.weather, x - 3, temperatureBaseline, size, G.DOT, FG);
+        else g.styledClock(s.weather, s.clockStyle, x, temperatureBaseline, digitsHeight, FG);
+        weatherIcon(g, s.weatherCode, s.daylight, s.light, s.ambientMs);
+    }
+
+    static void weatherIcon(G g, int c, boolean daylight, boolean light, long ms) {
+        if (c < 0) return;
         String[] icon = CLOUD, drops = null;
-        if (c <= 1) icon = s.daylight ? SUN : MOON;
-        else if (c == 2 && s.daylight) icon = PARTLY;
+        if (c <= 1) icon = daylight ? SUN : MOON;
+        else if (c == 2 && daylight) icon = PARTLY;
         else if (c == 45 || c == 48) icon = FOG;
         else if (c >= 95) drops = STORM;
         else if ((c >= 71 && c <= 77) || c == 85 || c == 86) drops = SNOW;
         else if (c >= 51) drops = RAIN;
 
-        matrix(g, icon, drops, s.light, weatherTint(s));
-    }
-
-    private static int weatherTint(State s) {
-        int code = s.weatherCode;
-        if (code >= 95) return 0xFF8270B2;
-        if ((code >= 71 && code <= 77) || code == 85 || code == 86) return 0xFF9BBACD;
-        if (code >= 51) return 0xFF5C83B0;
-        if (s.daylight && code <= 2) return 0xFFD58E53;
-        if (code <= 1) return 0xFF777FB4;
-        return GREY;
+        matrix(g, icon, drops, light, ms);
     }
 
     private static void weatherSetup(G g, State s) {
-        matrix(g, CLOUD, null, s.light, ART);
+        matrix(g, CLOUD, null, s.light, -1);
         float x = 1084;
-        g.text("TIEMPO", x, 184 + WEATHER_DROP, 22, G.DOT_BOLD, GREY);
-        g.text("Añade una ciudad", x, 218 + WEATHER_DROP, 21, G.SANS, FG);
-        g.text("Opciones › Tiempo", x, 242 + WEATHER_DROP, 17, G.SANS, GREY);
+        g.text("TIEMPO", x, 184, 22, G.DOT_BOLD, GREY);
+        g.text("Añade una ciudad", x, 218, 21, G.SANS, FG);
+        g.text("Opciones › Tiempo", x, 242, 17, G.SANS, GREY);
     }
 
     /** Matriz decorativa; mientras se consulta el clima, una onda recorre los puntos. */
@@ -357,48 +424,52 @@ public final class Ui {
                     float wave = (float) (0.5 + 0.5 * Math.sin(phase));
                     ink = blend(BG, ink, 0.28f + 0.72f * wave);
                 }
-                g.circle(WEATHER_LEFT + i * 14, HERO_CENTER + WEATHER_DROP + (j - 5) * 14, r, ink);
+                g.circle(WEATHER_LEFT + i * 14, HERO_CENTER + (j - 5) * 14, r, ink);
             }
         }
     }
 
-    private static void matrix(G g, String[] icon, String[] drops, boolean light, int tint) {
+    private static void matrix(G g, String[] icon, String[] drops, boolean light, long ms) {
+        float breath = wave(ms, 5200, 0);
         int top = drops != null ? 0 : (11 - icon.length) / 2;
         for (int j = 0; j < 11; j++) {
             int row = j - top;
             String line = row >= 0 && row < icon.length ? icon[row] : "";
             if (drops != null && j >= 11 - drops.length) line = drops[j - (11 - drops.length)];
-            for (int i = -8; i <= 8; i++) {
-                int col = i + line.length()/2;
-                char pixel = col >= 0 && col < line.length() ? line.charAt(col) : '.';
+            for (int col = 0; col < line.length(); col++) {
+                char pixel = line.charAt(col);
+                if (pixel == '.') continue;
+                int i = col - line.length()/2;
                 float d = (float)Math.hypot(i, j - 5);
-                float x = 18 + (82 + i) * (34f/3), y = HERO_CENTER + WEATHER_DROP + (j-5)*(34f/3);
-                if (pixel == '.') {
-                    float fade = Math.max(0, 1 - d / 8);
-                    if (fade > 0) {
-                        int ink = blend(ART, tint, light ? .40f : .52f);
-                        g.circle(x, y, .65f + 2.4f * fade, blend(BG, ink, fade * .78f));
-                    }
-                } else {
-                    int ink = FG;
-                    if (pixel == '#' && (icon == CLOUD || icon == PARTLY)) {
-                        int cloudRow = icon == PARTLY ? row - 3 : row;
-                        float depth = Math.max(0, Math.min(1, cloudRow / 6f));
-                        ink = blend(light ? ART : GREY, light ? GREY : ART, depth);
-                    }
-                    if (icon == SUN || (icon == PARTLY && pixel == '+')) {
-                        double distance = icon == SUN ? d : Math.hypot(i+3,row-4);
-                        int opacity = distance <= 2.9 ? 255 : 155;
-                        ink = (opacity << 24) | 0xF33732;
-                    } else if (pixel == '+' && drops != null) {
-                        int opacity = drops == RAIN ? 145 + (j-8)*55
-                                : drops == SNOW && j != 9 ? 175 : 255;
-                        ink = (opacity << 24) | 0xF33732;
-                    } else if (icon == FOG || (icon == MOON && pixel == '+')) {
-                        ink = ART;
-                    }
-                    g.circle(x,y,5.1f-d*.14f,ink);
+                float x = 18 + (82 + i) * (34f/3), y = HERO_CENTER + (j-5)*(34f/3);
+                int ink = FG;
+                if (pixel == '#' && (icon == CLOUD || icon == PARTLY)) {
+                    int cloudRow = icon == PARTLY ? row - 3 : row;
+                    float depth = Math.max(0, Math.min(1, cloudRow / 6f));
+                    ink = blend(light ? ART : GREY, light ? GREY : ART, depth);
                 }
+                if (icon == SUN || (icon == PARTLY && pixel == '+')) {
+                    double distance = icon == SUN ? d : Math.hypot(i+3,row-4);
+                    int opacity = distance <= 2.9 ? 255 : 155 + Math.round(63 * breath);
+                    ink = (opacity << 24) | 0xF33732;
+                } else if (pixel == '+' && drops != null) {
+                    int opacity = drops == RAIN ? 145 + (j-8)*55
+                            : drops == SNOW && j != 9 ? 175 : 255;
+                    if (ms >= 0) {
+                        if (drops == STORM) opacity = 218 + Math.round(37 * wave(ms, 3800, 0));
+                        else opacity = 185 + Math.round(70 * wave(ms, drops == RAIN ? 1600 : 3200,
+                                (j - 8) * 1.55 + Math.floorDiv(i + 6, 4) * 2));
+                    }
+                    ink = (opacity << 24) | 0xF33732;
+                } else if (icon == FOG || (icon == MOON && pixel == '+')) {
+                    ink = ART;
+                }
+                if (ms >= 0 && (icon == FOG || (icon == MOON && pixel == '+')
+                        || (pixel == '#' && (icon == CLOUD || icon == PARTLY)))) {
+                    float shimmer = wave(ms, 7000, i * .38 + j * .12);
+                    ink = opacity(ink, .92f + .08f * shimmer);
+                }
+                g.circle(x,y,5.1f-d*.14f,ink);
             }
         }
     }
@@ -410,11 +481,79 @@ public final class Ui {
         return color;
     }
 
+    private static float wave(long ms, int period, double phase) {
+        return ms < 0 ? 0 : (float)Math.sin((ms % period) * (2 * Math.PI / period) - phase);
+    }
+
+    private static int opacity(int ink, float amount) {
+        return (ink & 0xffffff) | (Math.round((ink >>> 24) * amount) << 24);
+    }
+
+    // Doto 900, matriz 5 × 7 por filas desde la esquina superior izquierda.
+    private static final long[] DIGIT_MASKS = {
+        0x11518c544L, 0x7c84214c4L, 0x7c226422eL, 0x3a306221fL, 0x211f4a988L,
+        0x3a309b43fL, 0x3a336844cL, 0x08444221fL, 0x3a317462eL, 0x1910b662eL
+    };
+
+    private static int[] shuffledDots(char digit) {
+        long mask = DIGIT_MASKS[digit - '0'];
+        int[] dots = new int[Long.bitCount(mask)];
+        java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
+        for (int n = 0; mask != 0; n++, mask &= mask - 1) {
+            int k = random.nextInt(n + 1);
+            dots[n] = dots[k];
+            dots[k] = Long.numberOfTrailingZeros(mask);
+        }
+        return dots;
+    }
+
+    static void prepareMinute(State s, String old) {
+        s.previousTime = old;
+        if (s.clockStyle != 0) return;
+        java.util.Arrays.fill(s.minuteDots, null);
+        for (int i = 0; i < s.time.length(); i++) {
+            char digit = s.time.charAt(i);
+            int prev = old.length() - s.time.length() + i;
+            if (digit == ':' || (prev >= 0 && digit == old.charAt(prev))) continue;
+            s.minuteDots[2*i] = prev < 0 ? new int[0] : shuffledDots(old.charAt(prev));
+            s.minuteDots[2*i+1] = shuffledDots(digit);
+        }
+    }
+
+    private static void clockDigits(G g, State s) {
+        float x = 62;
+        float t = s.minuteReveal;
+        for (int i = 0; i < s.time.length(); i++) {
+            String digit = s.time.substring(i, i + 1);
+            if (digit.equals(":")) {
+                // En esta fuente los dos puntos quedan una fila por debajo del centro.
+                g.text(digit, x, HERO_BASELINE - 16.8f, 176, G.DOT, FG);
+            } else if (t < 1 && s.minuteDots[2*i] != null) {
+                boolean erase = t < .5f;
+                int[] dots = s.minuteDots[2*i + (erase ? 0 : 1)];
+                int count = Math.round(dots.length * Math.abs(1 - 2*t));
+                if (count > 0) {
+                    if (erase) {
+                        int prev = s.previousTime.length() - s.time.length() + i;
+                        digit = s.previousTime.substring(prev, prev + 1);
+                    }
+                    g.clockDigit(digit, x, HERO_BASELINE, 176, FG, dots, count);
+                }
+            } else g.text(digit, x, HERO_BASELINE, 176, G.DOT, FG);
+            x += g.measure(digit, 176, G.DOT);
+        }
+    }
+
     private static void clock(G g, State s) {
         if (s.track == null) {
             g.text(s.date, 68, 124, 22, G.DOT_BOLD, GREY);
-            g.text(s.time, 62, HERO_BASELINE, 176, G.DOT, FG);
-            g.text(s.ampm, 62 + g.measure(s.time, 176, G.DOT) + 16, 268, 40, G.DOT_BOLD, GREY);
+            if (s.clockStyle != 0) {
+                float end = g.animatedClock(s, 68, HERO_BASELINE, 124, FG);
+                if (!s.ampm.isEmpty()) g.text(s.ampm, end+10, HERO_BASELINE, 27, G.DOT_BOLD, GREY);
+                return;
+            }
+            clockDigits(g, s);
+            g.text(s.ampm, 62 + g.measure(s.time, 176, G.DOT) + 16, HERO_BASELINE, 40, G.DOT_BOLD, GREY);
             return;
         }
         // Con una sesión de medios activa la hora se compacta para dejar sitio al reproductor.
@@ -448,7 +587,7 @@ public final class Ui {
         }
     }
 
-    private static String fit(G g, String text, float size, int font, float max) {
+    static String fit(G g, String text, float size, int font, float max) {
         if (g.measure(text, size, font) <= max) return text;
         while (text.length() > 1 && g.measure(text + "…", size, font) > max)
             text = text.substring(0, text.length() - 1);
@@ -469,19 +608,20 @@ public final class Ui {
         List<Program> programs = s.media(row);
         String heading = row == State.CONTINUE ? "CONTINUAR VIENDO" : "PARA TI";
         float top = suggestionTop(s, row), headingY = top - 16;
+        if (headingY - s.homeOffset > HEIGHT + 28) return;
         float height = CARD_HEIGHT;
         if (programs.isEmpty()) {
             if (row != State.FOR_YOU || !s.suggestionsSkeleton || !s.resumed.isEmpty()) return;
-            g.text(heading, 68, headingY, 18, G.DOT_BOLD, GREY);
+            g.text(heading, 68, headingY, 20, G.DOT_BOLD, blend(GREY, FG, .45f));
             skeleton(g, s);
             return;
         }
         int first = s.mediaIndex(row) / 5 * 5;
-        g.text(heading, 68, headingY, 18, G.DOT_BOLD, GREY);
+        g.text(heading, 68, headingY, 20, G.DOT_BOLD, blend(GREY, FG, .45f));
         if (s.row == row && s.col >= 0 && s.col < programs.size()) {
             String counter = (s.col + 1) + " / " + programs.size();
             float counterX = 1276 - g.measure(counter, 16, G.DOT_BOLD);
-            float titleX = 68 + g.measure(heading, 18, G.DOT_BOLD) + 22;
+            float titleX = 68 + g.measure(heading, 20, G.DOT_BOLD) + 22;
             Program item = programs.get(s.col);
             String detail = item.remainingMillis > 0
                     ? "Quedan " + (1 + (item.remainingMillis - 1) / 60000) + " min" : "";
@@ -505,32 +645,46 @@ public final class Ui {
             g.text(counter, counterX, headingY, 16, G.DOT_BOLD, GREY);
         }
         float reveal = s.row == row ? s.cardsReveal : 1;
-        g.beginMotion(50, top - 8, 1294, top + height + 8,
+        g.beginMotion(44, top - 20, 1300, top + height + 24,
                 18 * s.cardsDirection * (1 - reveal), 8 * (1 - reveal), .35f + .65f * reveal);
-        for (int i = first; i < Math.min(first+5, programs.size()); i++) {
-            Program p = programs.get(i);
-            float x = 68 + (i-first)*244;
+        int limit = Math.min(first + 5, programs.size());
+        for (int i = first; i < limit; i++) {
             boolean selected = s.row == row && s.col == i;
-            g.rect(x,top,232,height,22,selected ? FOCUS : CARD);
-            boolean poster = g.poster(p,x,top,232,height,selected);
-            if (!poster) {
+            float opacity = (s.light ? .24f : .14f) + (selected ? .14f * s.focusReveal : 0);
+            g.posterGlow(programs.get(i), 68 + (i - first) * CARD_STEP, top, opacity);
+        }
+        for (int i = first; i < limit; i++) {
+            Program p = programs.get(i);
+            boolean selected = s.row == row && s.col == i;
+            float grow = selected ? 4 * s.focusReveal : 0;
+            float x = 68 + (i - first) * CARD_STEP - grow;
+            float y = top - grow * height / CARD_WIDTH;
+            float width = CARD_WIDTH + 2 * grow;
+            float h = height * width / CARD_WIDTH;
+            float radius = CARD_RADIUS * width / CARD_WIDTH;
+            int base = selected ? FOCUS : CARD;
+            g.rect(x, y, width, h, radius, base);
+            if (g.poster(p, x, y, width, h)) {
+                g.sourceLogo(p.pkg, x + 7, y + 7, 32);
+            } else {
                 if (g.posterPending(p)) {
                     s.posterLoading = true;
-                    skeletonDots(g, s, x, top, 232, height, selected ? FOCUS : CARD, i);
-                } else g.plainIcon(p.pkg,x+94,top+10,44,FG);
+                    skeletonDots(g, s, x, y, width, h, base, i);
+                } else g.plainIcon(p.pkg, x + width / 2 - 22, y + h / 2 - 22, 44, FG);
             }
-            // La fuente se reconoce por su marca, como los iconos de la fila de Inicio.
-            // El doble fondo oscuro mantiene legible el icono sin tapar demasiado el cartel.
-            float badgeX = x + 8;
-            g.rect(badgeX,top+6,36,32,16,0x550B0B0C);
-            g.rect(badgeX+2,top+8,32,28,14,0x660B0B0C);
-            g.plainIcon(p.pkg,badgeX+6,top+10,24,0xFFF4F4F4);
-            if (selected) g.stroke(x-3,top-3,238,height+6,22,FG,1.8f + .7f * s.focusReveal,false);
+            if (selected) {
+                int accent = g.posterAccent(p);
+                int border = accent == 0 ? FG : blend(FG, accent, s.focusReveal * .78f);
+                g.stroke(x - 3, y - 3, width + 6, h + 6, radius + 3, border, 2.8f, false);
+            }
         }
         g.endMotion();
     }
 
-    private static final float CARD_HEIGHT = 150;
+    static final float CARD_RADIUS = 29;
+    static final float CARD_WIDTH = 228;
+    private static final float CARD_STEP = 245;
+    static final float CARD_HEIGHT = 150;
 
     private static float suggestionTop(State s, int row) {
         float first = s.inputs.isEmpty() ? 544 : 504;
@@ -555,9 +709,9 @@ public final class Ui {
     private static void skeleton(G g, State s) {
         float top = suggestionTop(s, State.FOR_YOU);
         for (int i = 0; i < 5; i++) {
-            float x = 68 + i * 244;
-            g.rect(x, top, 232, CARD_HEIGHT, 22, CARD);
-            skeletonDots(g, s, x, top, 232, CARD_HEIGHT, CARD, i);
+            float x = 68 + i * CARD_STEP;
+            g.rect(x, top, CARD_WIDTH, CARD_HEIGHT, CARD_RADIUS, CARD);
+            skeletonDots(g, s, x, top, CARD_WIDTH, CARD_HEIGHT, CARD, i);
         }
     }
 
@@ -583,6 +737,12 @@ public final class Ui {
         return cards ? (s.inputs.isEmpty() ? 338 : 308) : (s.inputs.isEmpty() ? 372 : 360);
     }
 
+    private static float entryOffset(State s, int order) {
+        float delay = Math.min(order, 9) * .045f;
+        float progress = Math.max(0, (s.pageReveal - delay) / (1 - delay));
+        return 12 * (1 - progress) * (1 - progress);
+    }
+
     private static void apps(G g, State s) {
         float top = favoritesTop(s);
         float tile = 120;
@@ -593,9 +753,9 @@ public final class Ui {
             float amount = focused ? s.favoriteTint : pkg.equals(s.previousFavorite) ? 1 - s.favoriteTint : 0;
             int accent = amount > 0 && !s.originalIcons ? favoriteAccent(pkg) : 0;
             int ink = accent == 0 ? FG : blend(FG, accent, amount * (s.light ? .84f : .91f));
-            appTile(g, s, pkg, label, 68 + i * 136f, top, focused, i, tile, ink);
+            appTile(g, s, pkg, label, 68 + i * 136f, top + entryOffset(s, i), focused, i, tile, ink);
         }
-        addFavorite(g, 68 + s.apps.size() * 136f, top, s.row == 1 && s.col == s.apps.size(), s.focusReveal, tile);
+        addFavorite(g, 68 + s.apps.size() * 136f, top + entryOffset(s, s.apps.size()), s.row == 1 && s.col == s.apps.size(), s.focusReveal, tile);
     }
 
     private static int favoriteAccent(String pkg) {
@@ -636,7 +796,7 @@ public final class Ui {
     private static void appTile(G g, State s, String pkg, String label, float x, float y, boolean f, int index, float tile, int ink) {
         float size = tile;
         if (f) {
-            float grow = 2 + 3 * s.focusReveal;
+            float grow = 2 + 3 * s.focusReveal + 4 * s.launchPress;
             x -= grow;
             y -= grow;
             size += 2 * grow;
@@ -663,7 +823,7 @@ public final class Ui {
     /** Widget de reproducción en el hueco superior izquierdo, donde estaba la hora grande. */
     private static void player(G g, State s) {
         if (s.track == null) return;
-        float width = 720, height = 124, x = 68, y = HERO_CENTER + WEATHER_DROP - height / 2;
+        float width = 720, height = 124, x = 68, y = 152;
         boolean focus = s.row == 3;
         g.rect(x, y, width, height, 22, CARD);
         float inset = 14, art = 96;
@@ -700,13 +860,27 @@ public final class Ui {
         }
     }
 
+    static float libraryX(int index) {
+        return 120 + index % Navigation.COLS * 168;
+    }
+
+    static float libraryY(int index) {
+        return 132 + index % Navigation.PAGE / Navigation.COLS * 132;
+    }
+
+    static float haloCenterY(State s) {
+        return s.library ? libraryY(s.index) + 48 : favoritesTop(s) + 60 - s.homeOffset;
+    }
+
     private static void library(G g, State s) {
         int start = s.index / Navigation.PAGE * Navigation.PAGE;
         int pages = Math.max(1, (s.catalog.size() + Navigation.PAGE - 1) / Navigation.PAGE);
         g.text((1 + start / Navigation.PAGE) + " / " + pages, 1160, 109, 20, G.DOT_BOLD, GREY);
         if (s.catalog.isEmpty()) g.text("Sin aplicaciones visibles", 68, 213, 24, G.SANS, FG);
         for (int i = start; i < Math.min(start + Navigation.PAGE, s.catalog.size()); i++) {
-            float x = 120 + (i - start) % Navigation.COLS * 168, y = 132 + (i - start) / Navigation.COLS * 132;
+            int order = (i - start) / Navigation.COLS + i % Navigation.COLS;
+            float x = libraryX(i);
+            float y = libraryY(i) + entryOffset(s, order);
             boolean focused = s.libraryTab < 0 && i == s.index;
             appTile(g, s, s.catalog.get(i), s.titles.get(i), x, y, focused, i, 96, FG);
         }

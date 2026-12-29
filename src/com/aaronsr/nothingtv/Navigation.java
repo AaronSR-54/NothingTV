@@ -15,10 +15,17 @@ final class Navigation {
     }
 
     static void move(Ui.State s, int dx, int dy) {
+        int header = s.headerColumn();
+        if (header >= 0 && dx != 0) {
+            int next = Math.floorMod(header + dx, Ui.columns(s, 0));
+            if (s.page() != 0) s.libraryTab = next;
+            else s.col = next;
+            return;
+        }
+        if (s.forecastPage) return;
         if (s.library) {
             if (s.libraryTab >= 0) {
                 if (dy > 0 && !s.catalog.isEmpty()) s.libraryTab = -1;
-                else s.libraryTab = Math.max(0, Math.min(Ui.columns(s, 0) - 1, s.libraryTab + dx));
             } else if (dy < 0 && s.index % PAGE < COLS) {
                 s.libraryTab = 1;
             } else {
@@ -43,8 +50,7 @@ final class Navigation {
                 else if (Ui.State.mediaRow(row)) col = s.mediaIndex(row);
                 break;
             }
-        } else if (row == 0 && col == 0 && dx < 0) {
-            col = Ui.columns(s, 0) - 1;
+
         } else col += dx;
         s.row = row;
         s.col = Math.max(0, Math.min(col, Ui.columns(s, row) - 1));

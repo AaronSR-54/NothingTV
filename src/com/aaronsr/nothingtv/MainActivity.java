@@ -125,6 +125,10 @@ public class MainActivity extends Activity {
 
         getExternalFilesDir("icons");
 
+        state.clockStyle = prefs().getInt("clockStyle", 0);
+        if (state.clockStyle < 0 || state.clockStyle >= ClockFaces.NAMES.length) state.clockStyle = 0;
+        state.dynamicBackground = prefs().getBoolean("dynamicBackground",
+                !"neutral".equals(prefs().getString("backgroundStyle", "")));
         screen = new Screen(this);
         setContentView(screen);
         screen.requestFocus();
@@ -133,10 +137,15 @@ public class MainActivity extends Activity {
     private String pendingProgramFocus;
 
     private void rememberLaunch(String kind, String key) {
-        prefs().edit().putString("launchKind", kind).putString("launchKey", key).apply();
+        SharedPreferences.Editor edit = prefs().edit().putString("launchKind", kind).putString("launchKey", key);
+        if (state.lastApp < state.apps.size()) edit.putString("lastFavorite", state.apps.get(state.lastApp));
+        else edit.remove("lastFavorite");
+        edit.apply();
     }
 
     private void restoreLaunchFocus() {
+        int last = state.apps.indexOf(prefs().getString("lastFavorite", ""));
+        if (last >= 0) state.lastApp = last;
         String key = prefs().getString("launchKey", "");
         switch (prefs().getString("launchKind", "")) {
             case "favorite":
@@ -147,7 +156,7 @@ public class MainActivity extends Activity {
                 int app = state.catalog.indexOf(key);
                 if (app >= 0) {
                     state.index = app;
-                    openLibrary(false);
+                    openLibrary();
                 }
                 break;
             case "program":
@@ -160,30 +169,42 @@ public class MainActivity extends Activity {
         return getSharedPreferences("config", 0);
     }
 
-    private boolean firstResume = true;
+    private boolean firstResume = true, foreground;
+    private int catalogGeneration;
+    private boolean observing;
+    private final Runnable resumeServices = () -> {
+        if (!foreground) return;
+        startObservers();
+        refreshCatalog();
+        reloadInputs();
+    };
 
     @Override protected void onResume() {
         super.onResume();
-        String deviceName = null;
-        try {
-            deviceName = Settings.Global.getString(getContentResolver(), "device_name");
-        } catch (SecurityException ignored) { /* Algunos fabricantes restringen la lectura. */ }
-        if (deviceName == null || deviceName.trim().isEmpty()) deviceName = android.os.Build.MODEL;
-        state.deviceName = deviceName.trim().toUpperCase(java.util.Locale.ROOT);
+        foreground = true;
+        screen.resumeDrawing();
+        if (firstResume) {
+            firstResume = false;
+            loadApps();
+            restoreLaunchFocus();
+            loadInputs();
+            startObservers();
+        } else {
+            // El primer fotograma usa el contenido anterior. Las consultas se reanudan después.
+            screen.postOnAnimationDelayed(resumeServices, 50);
+        }
+    }
+
+    private void startObservers() {
+        if (!foreground || observing) return;
+        observing = true;
         try {
             getContentResolver().registerContentObserver(TvContract.PreviewPrograms.CONTENT_URI, true, programObserver);
             getContentResolver().registerContentObserver(TvContract.WatchNextPrograms.CONTENT_URI, true, programObserver);
         } catch (SecurityException ignored) {}
-        loadApps();
-        if (firstResume) {
-            firstResume = false;
-            restoreLaunchFocus();
-        }
-        loadInputs();
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (tim != null) tim.registerCallback(inputChanges, handler);
         handler.post(tick);
-        logFocus();
         watchMusic();
         IntentFilter filter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
         handler.post(accessoryTick);
@@ -191,22 +212,42 @@ public class MainActivity extends Activity {
         else registerReceiver(signal, filter);
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (screen == null || level < TRIM_MEMORY_RUNNING_LOW) return;
+        if (!foreground && screen.rows != null) screen.rows.clear();
+        if (!foreground || level == TRIM_MEMORY_RUNNING_CRITICAL) {
+            images.trimToSize(level >= TRIM_MEMORY_BACKGROUND ? 2048 : 4096);
+            screen.logoCache.evictAll();
+            screen.weatherIcons.evictAll();
+        }
+    }
+
     @Override protected void onDestroy() {
         super.onDestroy();
         generation++;
+        weatherGeneration++;
+        suggestionGeneration++;
+        handler.removeCallbacksAndMessages(null);
         worker.shutdownNow();
         posters.shutdownNow();
     }
 
     @Override protected void onPause() {
         super.onPause();
-        getContentResolver().unregisterContentObserver(programObserver);
+        foreground = false;
+        catalogGeneration++;
+        screen.removeCallbacks(resumeServices);
+        screen.pauseDrawing();
         handler.removeCallbacks(reloadPrograms);
         drop();
         handler.removeCallbacks(tick);
         handler.removeCallbacks(showSkeleton);
         handler.removeCallbacks(loadingFrame);
         animating = false;
+        if (!observing) return;
+        observing = false;
+        getContentResolver().unregisterContentObserver(programObserver);
         unwatchMusic();
         unregisterReceiver(signal);
         handler.removeCallbacks(accessoryTick);
@@ -240,24 +281,45 @@ public class MainActivity extends Activity {
         return new ArrayList<String>(out);
     }
 
+    private Map<String,String> scanApps() {
+        Map<String,String> result = new LinkedHashMap<>();
+        Set<String> hidden = prefs().getStringSet("hidden", Collections.emptySet());
+        for (String pkg : installed()) if (!hidden.contains(pkg)) result.put(pkg, label(pkg));
+        return result;
+    }
+
+    private void refreshCatalog() {
+        int request = ++catalogGeneration;
+        worker.execute(() -> {
+            Map<String,String> scanned = scanApps();
+            Order order = Order.load(Order.file(this));
+            handler.post(() -> {
+                if (request != catalogGeneration || !foreground) return;
+                if (!state.moving) applyApps(scanned, order);
+                refreshSuggestions();
+            });
+        });
+    }
+
     private void loadApps() {
+        catalogGeneration++;
+        applyApps(scanApps(), Order.load(Order.file(this)));
+        refreshSuggestions();
+    }
+
+    private void applyApps(Map<String,String> scanned, Order saved) {
         String focused = state.row == 1 && state.col < state.apps.size() ? state.apps.get(state.col) : null;
         String selected = state.index < state.catalog.size() ? state.catalog.get(state.index) : null;
-        Set<String> hidden = prefs().getStringSet("hidden", Collections.emptySet());
         names.clear();
+        names.putAll(scanned);
         state.catalog.clear();
+        state.catalog.addAll(scanned.keySet());
         state.titles.clear();
-        for (String pkg : installed()) {
-            if (hidden.contains(pkg)) continue;
-            names.put(pkg, label(pkg));
-            state.catalog.add(pkg);
-        }
         Collections.sort(state.catalog, (a,b) -> names.get(a).compareToIgnoreCase(names.get(b)));
         for (String pkg : state.catalog) state.titles.add(names.get(pkg));
         state.index = state.catalog.contains(selected) ? state.catalog.indexOf(selected)
                 : Math.max(0, Math.min(state.index, state.catalog.size() - 1));
 
-        Order saved = Order.load(Order.file(this));
         List<String> wanted = Order.docked(saved, DEFAULTS) >= 0 ? saved.keys : DEFAULTS;
         state.apps.clear();
         state.labels.clear();
@@ -273,12 +335,17 @@ public class MainActivity extends Activity {
         if (focused != null && state.apps.contains(focused)) state.col = state.apps.indexOf(focused);
         state.col = Math.max(0, Math.min(state.col, Ui.columns(state, state.row) - 1));
         if (state.row == 1) state.lastApp = state.col;
+        else state.lastApp = Math.min(state.lastApp, state.apps.size());
         if (state.library && state.catalog.isEmpty() && state.libraryTab < 0) state.libraryTab = 1;
-        refreshSuggestions();
     }
 
     private final ExecutorService posters = Executors.newFixedThreadPool(3);
-    private final android.util.LruCache<String,Bitmap> images = new android.util.LruCache<>(32);
+    // Hasta dos pantallas completas de dos filas. El límite en bytes evita multiplicar el coste en 4K.
+    private final android.util.LruCache<String,PosterArt> images = new android.util.LruCache<String,PosterArt>(8 * 1024) {
+        @Override protected int sizeOf(String key, PosterArt art) {
+            return (art.image.getAllocationByteCount() + art.glow.getAllocationByteCount() + 1023) / 1024;
+        }
+    };
     private final Set<String> requested = new HashSet<>();
     private final Set<String> failedPosters = new HashSet<>();
     private int suggestionGeneration;
@@ -288,13 +355,13 @@ public class MainActivity extends Activity {
     private final android.database.ContentObserver programObserver = new android.database.ContentObserver(handler) {
         @Override public void onChange(boolean selfChange) {
             handler.removeCallbacks(reloadPrograms);
-            handler.postDelayed(reloadPrograms, 1000);
+            if (foreground) handler.postDelayed(reloadPrograms, 1000);
         }
     };
 
     /** Arranca la animación de carga a unos 12 fps, solo mientras hay algo esperando. */
     private void animateLoading() {
-        if (animating || !(state.suggestionsSkeleton || state.weatherLoading || state.posterLoading || state.iconLoading)) return;
+        if (!foreground || animating || !(state.suggestionsSkeleton || state.weatherLoading || state.posterLoading || state.iconLoading)) return;
         try {
             if (Settings.Global.getFloat(getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f) {
                 state.anim = 0;
@@ -308,13 +375,12 @@ public class MainActivity extends Activity {
 
     private void refreshSuggestions() {
         int version = ++suggestionGeneration;
-        requested.clear();
         failedPosters.clear();
         boolean enabled = prefs().getBoolean("suggestions", true);
         handler.removeCallbacks(showSkeleton);
         state.suggestionsLoading = enabled;
         state.suggestionsSkeleton = false;
-        if (enabled && state.programs.isEmpty() && state.resumed.isEmpty()) handler.postDelayed(showSkeleton, 250);
+        if (foreground && enabled && state.programs.isEmpty() && state.resumed.isEmpty()) handler.postDelayed(showSkeleton, 250);
         screen.invalidate();
         Map<String,String> visible = new HashMap<>(names);
         // TizenTube usa el canal de YouTube aunque su lanzador esté oculto.
@@ -475,7 +541,7 @@ public class MainActivity extends Activity {
     private void moveFavorite(String pkg) {
         int position = state.apps.indexOf(pkg);
         if (position < 0) return;
-        screen.showPage(false);
+        screen.showPage(0);
         state.row = 1;
         state.col = state.lastApp = position;
         state.moving = true;
@@ -510,6 +576,7 @@ public class MainActivity extends Activity {
         state.time = use24 ? String.format(Locale.ROOT, "%02d:%02d", hour, c.get(Calendar.MINUTE)) : Ui.clock12(c);
         state.ampm = use24 ? "" : Ui.ampm(c);
         state.date = Ui.date(c);
+        updateSolar(c);
         theme();
         timer();
 
@@ -577,6 +644,7 @@ public class MainActivity extends Activity {
 
     private void drop() {
         if (state.moving) {
+            catalogGeneration++;
             state.moving = false;
             saveOrder(state.apps);
             state.lastApp = state.col;
@@ -853,9 +921,29 @@ public class MainActivity extends Activity {
     }
 
     // La portada se integra en la tarjeta y conserva el color de la fuente.
-    private Bitmap posterBitmap(Bitmap art, float width, float height) {
+    private static final class PosterArt {
+        final Bitmap image, glow;
+        final int accent;
+
+        PosterArt(Bitmap image, int accent) {
+            this.image = image;
+            this.accent = accent;
+            // Máscara a media resolución con 20 unidades de margen por lado.
+            glow = Bitmap.createBitmap((int) Ui.CARD_WIDTH / 2 + 20,
+                    (int) Ui.CARD_HEIGHT / 2 + 20, Bitmap.Config.ARGB_8888);
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(accent);
+            paint.setMaskFilter(new android.graphics.BlurMaskFilter(8, android.graphics.BlurMaskFilter.Blur.NORMAL));
+            new Canvas(glow).drawRoundRect(10, 10, glow.getWidth() - 10, glow.getHeight() - 10,
+                    Ui.CARD_RADIUS / 2, Ui.CARD_RADIUS / 2, paint);
+        }
+    }
+
+    private Bitmap posterBitmap(Bitmap art) {
+        float width = Ui.CARD_WIDTH, height = Ui.CARD_HEIGHT;
         DisplayMetrics m = getResources().getDisplayMetrics();
         float k = Math.min(m.widthPixels / (float) Ui.WIDTH, m.heightPixels / (float) Ui.HEIGHT);
+        k = Math.min(k, 2f);
         int w = Math.max(1,Math.round(width*k)), h = Math.max(1,Math.round(height*k));
         Bitmap bitmap = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
@@ -867,8 +955,44 @@ public class MainActivity extends Activity {
         matrix.postTranslate((w-art.getWidth()*scale)/2,(h-art.getHeight()*scale)*.35f);
         photo.setLocalMatrix(matrix);
         paint.setShader(photo);
-        canvas.drawRoundRect(new RectF(0,0,w,h),22*k,22*k,paint);
+        float radius = Ui.CARD_RADIUS * k;
+        canvas.drawRoundRect(0, 0, w, h, radius, radius, paint);
+        int alpha = logoShadeAlpha(bitmap, k);
+        if (alpha > 0) {
+            paint.setShader(new LinearGradient(0, 0, 62 * k, 62 * k,
+                    new int[] {alpha << 24, Math.round(alpha * .8f) << 24,
+                            Math.round(alpha * .2f) << 24, Color.TRANSPARENT},
+                    new float[] {0, .36f, .73f, 1}, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(0, 0, w, h, radius, radius, paint);
+        }
         return bitmap;
+    }
+
+    private static int logoShadeAlpha(Bitmap poster, float scale) {
+        // Incluye los trazos finos de texto que se pierden al muestrear una cuadrícula.
+        int left = Math.round(9 * scale);
+        int top = Math.round(11 * scale);
+        int width = Math.max(1, Math.round(28 * scale));
+        int height = Math.max(1, Math.round(24 * scale));
+        int[] pixels = new int[width * height];
+        poster.getPixels(pixels, 0, width, left, top, width, height);
+        int dark = 0;
+        int bright = 0;
+        int[] histogram = new int[256];
+        for (int pixel : pixels) {
+            int luma = (54 * Color.red(pixel) + 183 * Color.green(pixel)
+                    + 19 * Color.blue(pixel)) / 256;
+            histogram[luma]++;
+            if (luma < 85) dark++;
+            if (luma >= 180) bright++;
+        }
+        // Un fondo oscuro con detalles blancos necesita contraste incluso si son escasos.
+        if (dark >= pixels.length * .15f && bright >= pixels.length * .01f) return 210;
+        int remaining = Math.max(1, pixels.length / 4);
+        int level = 255;
+        while (remaining > histogram[level]) remaining -= histogram[level--];
+        if (level <= 110) return 0;
+        return Math.min(160, Math.round(320f * (level - 110) / level));
     }
 
     private final MediaController.Callback changes = new MediaController.Callback() {
@@ -911,6 +1035,16 @@ public class MainActivity extends Activity {
         follow(null);
     }
 
+    private void updateSolar(Calendar now) {
+        try {
+            state.solar.update(now, Double.parseDouble(prefs().getString("city_lat", "")),
+                    Double.parseDouble(prefs().getString("city_lon", "")));
+        } catch (NumberFormatException missingCity) {
+            state.solar.update(now, Double.NaN, Double.NaN);
+        }
+    }
+
+    private Forecast forecast;
     private volatile int weatherGeneration;
     private void network() {
         if (System.currentTimeMillis() - lastWeather <= 1800000) return;
@@ -924,6 +1058,7 @@ public class MainActivity extends Activity {
         new Thread() {
             @Override public void run() {
                 JSONObject result = null;
+                Forecast outlook = null;
                 String name = prefs().getString("location", "");
                 try {
                     String at = lat, to = lon;
@@ -937,17 +1072,22 @@ public class MainActivity extends Activity {
                         if (!city.equals(prefs().getString("city", ""))) return;
                         prefs().edit().putString("location", name).putString("city_lat", at).putString("city_lon", to).remove("city").apply();
                     }
-                    result = get("https://api.open-meteo.com/v1/forecast?latitude="
+                    JSONObject data = get("https://api.open-meteo.com/v1/forecast?latitude="
                             + Float.parseFloat(at) + "&longitude=" + Float.parseFloat(to)
-                            + "&current=temperature_2m,weather_code,is_day").getJSONObject("current");
+                            + Forecast.QUERY);
+                    result = data.getJSONObject("current");
+                    outlook = new Forecast(data);
                 } catch (Exception ignored) {}
                 final JSONObject w = result;
+                final Forecast nextForecast = outlook;
                 final String resolved = name;
                 handler.post(new Runnable() {
                     @Override public void run() {
                         if (request != weatherGeneration) return;
                         state.weatherLoading = false;
+                        updateSolar(Calendar.getInstance());
                         if (w != null && !Double.isNaN(w.optDouble("temperature_2m"))) {
+                            forecast = nextForecast;
                             state.city = resolved.toUpperCase(Locale.ROOT);
                             state.weather = Math.round(w.optDouble("temperature_2m")) + "°C";
                             state.weatherCode = w.optInt("weather_code");
@@ -977,11 +1117,13 @@ public class MainActivity extends Activity {
         HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
         h.setConnectTimeout(4000);
         h.setReadTimeout(4000);
-        BufferedReader r = new BufferedReader(new InputStreamReader(h.getInputStream(), "UTF-8"));
-        StringBuilder body = new StringBuilder();
-        for (String line; (line = r.readLine()) != null; ) body.append(line);
-        r.close();
-        return new JSONObject(body.toString());
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(h.getInputStream(), "UTF-8"))) {
+            StringBuilder body = new StringBuilder();
+            for (String line; (line = r.readLine()) != null; ) body.append(line);
+            return new JSONObject(body.toString());
+        } finally {
+            h.disconnect();
+        }
     }
 
     private boolean start(Intent i) {
@@ -997,6 +1139,20 @@ public class MainActivity extends Activity {
             return true;
         } catch (ActivityNotFoundException | SecurityException unavailable) {
             return false;
+        }
+    }
+
+    private void launchApp(String pkg, String kind) {
+        Intent intent = launchIntent(pkg);
+        if (intent == null) { notice("Aplicación no disponible"); return; }
+        try {
+            Bundle animation = ValueAnimator.areAnimatorsEnabled()
+                    ? android.app.ActivityOptions.makeCustomAnimation(this, R.anim.app_enter, R.anim.app_exit).toBundle()
+                    : null;
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), animation);
+            rememberLaunch(kind, pkg);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            notice("No se pudo abrir");
         }
     }
 
@@ -1021,7 +1177,7 @@ public class MainActivity extends Activity {
             if (state.col == state.apps.size()) chooseApps();
             else {
                 String pkg = state.apps.get(state.col);
-                if (start(launchIntent(pkg))) rememberLaunch("favorite", pkg);
+                launchApp(pkg, "favorite");
             }
         } else if (Ui.State.mediaRow(state.row)) {
             openProgram();
@@ -1046,8 +1202,8 @@ public class MainActivity extends Activity {
     }
 
     private void pressHeader(int column) {
-        if (column < 2) return;
-        int button = column - 2 + (state.timer == null ? 1 : 0);
+        if (column < 3) return;
+        int button = column - 3 + (state.timer == null ? 1 : 0);
         if (button == 0) nextTimer();
         else if (button == 1) {
             String current = prefs().getString("theme", "auto");
@@ -1064,35 +1220,86 @@ public class MainActivity extends Activity {
         state.col = Math.min(state.lastApp, state.apps.size());
     }
 
+    // tv.sh verifica las rutas con índices, sin registrar aplicaciones ni títulos.
     private void logFocus() {
         android.util.Log.i("NothingTV", state.library ? "library " + state.index
-                : "home " + state.row + " " + state.col);
+                : state.forecastPage ? "weather" : "home " + state.row + " " + state.col);
     }
 
-    private void openLibrary(boolean fromTab) {
-        screen.showPage(true);
-        state.libraryTab = fromTab || state.catalog.isEmpty() ? 1 : -1;
+    private void openLibrary() {
+        screen.showPage(1);
+        state.libraryTab = state.catalog.isEmpty() ? 1 : -1;
         logFocus();
         screen.invalidate();
     }
 
-    private static final String[] BACKGROUNDS = {
-            "Neutro", "Matriz animada", "Halo flotante", "Halo al navegar", "Pulso del clima"
-    };
-    private static final List<String> BACKGROUND_KEYS = Arrays.asList(
-            "neutral", "matrix", "floating", "focus", "weather");
     private AlertDialog optionsDialog;
 
-    private int backgroundStyle() {
-        return Math.max(0, BACKGROUND_KEYS.indexOf(prefs().getString("backgroundStyle", "neutral")));
+    private final ClockFaces clocks = new ClockFaces();
+
+    private void chooseClock() {
+        if (optionsDialog != null) optionsDialog.dismiss();
+        int dp = Math.max(1, Math.round(getResources().getDisplayMetrics().density));
+        LinearLayout items = new LinearLayout(this);
+        items.setOrientation(LinearLayout.VERTICAL);
+        items.setPadding(10*dp, 4*dp, 10*dp, 0);
+        for (int i=0; i<ClockFaces.NAMES.length; i++) {
+            final int style = i;
+            View sample = new View(this) {
+                @Override protected void onMeasure(int width, int height) {
+                    setMeasuredDimension(resolveSize(146*dp, width), resolveSize(44*dp, height));
+                }
+                @Override protected void onDraw(Canvas c) {
+                    int color = state.light ? 0xFF171719 : 0xFFF2F2F2;
+                    float h = getHeight() * .70f;
+                    float base = (getHeight()+h)/2;
+                    if (style != 0) {
+                        clocks.draw(c, style == 1 ? "10:11" : "13:57", style, 0, base, h, color);
+                    } else {
+                        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                        p.setTypeface(screen.fonts[G.DOT]);
+                        p.setTextSize(h/.7f);
+                        p.setColor(color);
+                        c.drawText("10", 0, base, p);
+                        c.drawText(":", p.measureText("10"), base - h/7, p);
+                        c.drawText("11", p.measureText("10:"), base, p);
+                    }
+                }
+            };
+            optionRow(items, ClockFaces.NAMES[i], "", "", null, sample);
+        }
+        AlertDialog dialog = showMenu("Reloj", items, -2, 440, screen.okDownTime);
+        for (int i=0; i<items.getChildCount(); i++) {
+            final int style = i;
+            items.getChildAt(i).setOnClickListener(v -> {
+                screen.minute.snap(1);
+                state.clockStyle = style;
+                prefs().edit().putInt("clockStyle", style).apply();
+                dialog.dismiss();
+                screen.invalidate();
+            });
+        }
+        items.getChildAt(state.clockStyle).requestFocus();
     }
 
-    private void chooseBackground() {
-        if (optionsDialog != null) optionsDialog.dismiss();
-        contextMenu("Fondo", BACKGROUNDS, choice -> {
-            prefs().edit().putString("backgroundStyle", BACKGROUND_KEYS.get(choice)).apply();
+    private void backgroundToggle(LinearLayout parent) {
+        android.widget.Switch toggle = new android.widget.Switch(this);
+        toggle.setChecked(state.dynamicBackground);
+        toggle.setClickable(false);
+        toggle.setFocusable(false);
+        int accent = state.light ? 0xFFD8322D : 0xFFFF625B;
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        toggle.setThumbTintList(new android.content.res.ColorStateList(states,
+                new int[]{accent, state.light ? 0xFF747478 : 0xFFBBBBBF}));
+        toggle.setTrackTintList(new android.content.res.ColorStateList(states,
+                new int[]{(accent & 0xFFFFFF) | 0x55000000, state.light ? 0x33000000 : 0x44FFFFFF}));
+        optionRow(parent, "Fondo dinámico", "Ciclo solar y halo al navegar", "", () -> {
+            state.dynamicBackground = !state.dynamicBackground;
+            prefs().edit().putBoolean("dynamicBackground", state.dynamicBackground)
+                    .remove("backgroundStyle").apply();
+            toggle.setChecked(state.dynamicBackground);
             screen.invalidate();
-        }, backgroundStyle());
+        }, toggle);
     }
 
     private void options() {
@@ -1118,7 +1325,8 @@ public class MainActivity extends Activity {
         String iconLabel = "puntos".equals(iconMode) ? "PUNTOS"
                 : "originales".equals(iconMode) ? "ORIGINALES" : "LISOS";
         optionRow(look, "Iconos", "Estilo de los iconos de las apps", iconLabel, this::chooseIcons);
-        optionRow(look, "Fondo", "Estilo del fondo de Inicio", BACKGROUNDS[backgroundStyle()], this::chooseBackground);
+        optionRow(look, "Reloj", "Estilo de la hora y la temperatura", ClockFaces.NAMES[state.clockStyle], this::chooseClock);
+        backgroundToggle(look);
 
         LinearLayout info = optionSection(content, "INFORMACIÓN");
         String city = prefs().getString("city", prefs().getString("location", ""));
@@ -1243,6 +1451,7 @@ public class MainActivity extends Activity {
                 String installed = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
                 if (compareVersions(tag, installed) <= 0) {
                     handler.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         progress.dismiss();
                         new AlertDialog.Builder(this, dialogTheme()).setTitle("NothingTV está actualizado")
                                 .setMessage("Versión instalada: " + installed + "\nÚltima versión: " + tag)
@@ -1252,6 +1461,7 @@ public class MainActivity extends Activity {
                 }
                 String finalAssetUrl = assetUrl;
                 handler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     progress.dismiss();
                     new AlertDialog.Builder(this, dialogTheme()).setTitle("Actualización disponible")
                             .setMessage("NothingTV " + tag + " está disponible.\n\nLa instalación conservará tus ajustes.")
@@ -1261,6 +1471,7 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception error) {
                 handler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     progress.dismiss();
                     new AlertDialog.Builder(this, dialogTheme()).setTitle("No se pudo buscar")
                             .setMessage(error.getMessage() == null ? "Comprueba la conexión e inténtalo de nuevo." : error.getMessage())
@@ -1365,6 +1576,7 @@ public class MainActivity extends Activity {
                 if (apk != null) apk.delete();
                 String message = error.getMessage() == null ? "Comprueba la conexión e inténtalo de nuevo." : error.getMessage();
                 handler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     progress.dismiss();
                     new AlertDialog.Builder(this, dialogTheme()).setTitle("No se pudo actualizar")
                             .setMessage(message).setPositiveButton("Aceptar", null).show();
@@ -1395,6 +1607,11 @@ public class MainActivity extends Activity {
     }
 
     private void optionRow(LinearLayout parent, String title, String detail, String value, Runnable action) {
+        optionRow(parent, title, detail, value, action, null);
+    }
+
+    private void optionRow(LinearLayout parent, String title, String detail, String value,
+                           Runnable action, View accessory) {
         int dp = (int)(getResources().getDisplayMetrics().density + .5f);
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1436,12 +1653,16 @@ public class MainActivity extends Activity {
             stateText.setTextColor(state.light ? 0xFF66666B : 0xFFB8B8BC);
             row.addView(stateText, new LinearLayout.LayoutParams(-2, -2));
         }
-        TextView arrow = new TextView(this);
-        arrow.setText("›");
-        arrow.setTextSize(23);
-        arrow.setTextColor(state.light ? 0xFF77777B : 0xFF99999D);
-        arrow.setPadding(10*dp, 0, 0, 0);
-        row.addView(arrow, new LinearLayout.LayoutParams(-2, -2));
+        if (accessory != null) {
+            row.addView(accessory, new LinearLayout.LayoutParams(-2, -2));
+        } else {
+            TextView arrow = new TextView(this);
+            arrow.setText("›");
+            arrow.setTextSize(23);
+            arrow.setTextColor(state.light ? 0xFF77777B : 0xFF99999D);
+            arrow.setPadding(10*dp, 0, 0, 0);
+            row.addView(arrow, new LinearLayout.LayoutParams(-2, -2));
+        }
         if (action != null) row.setOnClickListener(v -> action.run());
         parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
@@ -1456,6 +1677,7 @@ public class MainActivity extends Activity {
                     if (i == selected) return;
                     prefs().edit().putString("icons", modes[i]).apply();
                     generation++;
+                    screen.iconMode = modes[i];
                     icons.clear();
                     pending.clear();
                     screen.invalidate();
@@ -1499,6 +1721,7 @@ public class MainActivity extends Activity {
                     SharedPreferences.Editor change = prefs().edit().putString(key, value);
                     if (key.equals("location")) {
                         weatherGeneration++;
+                        forecast = null;
                         state.weather = "";
                         state.weatherLoading = false;
                         lastWeather = 0;
@@ -1513,7 +1736,7 @@ public class MainActivity extends Activity {
         if (state.catalog.isEmpty()) return;
         String pkg = state.catalog.get(state.index);
         if (!held) {
-            if (start(launchIntent(pkg))) rememberLaunch("app", pkg);
+            launchApp(pkg, "app");
             return;
         }
         boolean pinned = state.apps.contains(pkg);
@@ -1579,9 +1802,9 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (state.moving) drop();
-        else if (state.library) {
-            screen.showPage(false);
-            if (state.row == 0 && state.col == 1) state.col = 0;
+        else if (state.page() != 0) {
+            screen.showPage(0);
+            if (state.row == 0) state.col = 0;
             logFocus();
         }
         else finish();
@@ -1644,7 +1867,15 @@ public class MainActivity extends Activity {
         if (dir == null) return null;
         File file = new File(dir, pkg + ".png");
         if (!file.isFile()) return null;
-        return drawnIcon(BitmapFactory.decodeFile(file.getPath()));
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getPath(), options);
+        if (options.outWidth < 1 || options.outHeight < 1) return null;
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = 1;
+        while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 768)
+            options.inSampleSize *= 2;
+        return drawnIcon(BitmapFactory.decodeFile(file.getPath(), options));
     }
 
     private Mono bundledIcon(String pkg) {
@@ -1715,20 +1946,57 @@ public class MainActivity extends Activity {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Typeface[] fonts;
         private Canvas canvas;
+        private final Motion launchPress = new Motion(0);
         private boolean okDown;
+        // API 29+: reutiliza las órdenes de dibujo sin mantener una captura de pantalla.
+        private final RowDisplayList rows = android.os.Build.VERSION.SDK_INT >= 29 ? new RowDisplayList() : null;
+        private boolean rowsDirty = true;
+        private final Paint circlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final DashPathEffect dashes = new DashPathEffect(new float[]{5,4}, 0);
+        private final Path dashedOutline = new Path();
+
+        @Override public void invalidate() {
+            rowsDirty = true;
+            super.invalidate();
+        }
+
+        @Override public boolean beginRows() {
+            if (rows == null || !canvas.isHardwareAccelerated()) return true;
+            // Durante una transición estos comandos caducan en el siguiente fotograma.
+            if (focus.running() || page.running() || favoriteColor.running() || homeScroll.running()
+                    || launchPress.running() || cards.running() || catalog.running() || state.moving) {
+                rowsDirty = true;
+                return true;
+            }
+            if (rowsDirty || !rows.ready()) {
+                canvas = rows.record(canvas);
+                return true;
+            }
+            rows.draw(canvas);
+            return false;
+        }
+
+        @Override public void endRows() {
+            if (rows != null && rows.recording()) {
+                canvas = rows.finish();
+                rowsDirty = state.iconLoading || state.posterLoading || state.suggestionsSkeleton;
+            }
+        }
+
         private long okDownTime;
         private final Runnable holdConfirm = () -> {
             if (!okDown || !hasWindowFocus() || state.moving) return;
+            launchPress.to(0, 100);
             if (state.library && state.libraryTab < 0 && !state.catalog.isEmpty()) {
                 okDown = false;
                 libraryPress(true);
-            } else if (!state.library && state.row == 1 && state.col < state.apps.size()) {
+            } else if (state.page() == 0 && state.row == 1 && state.col < state.apps.size()) {
                 okDown = false;
                 favoriteMenu(state.apps.get(state.col));
-            } else if (!state.library && Ui.State.mediaRow(state.row) && state.col < state.media(state.row).size()) {
+            } else if (state.page() == 0 && Ui.State.mediaRow(state.row) && state.col < state.media(state.row).size()) {
                 okDown = false;
                 programMenu(state.media(state.row).get(state.col));
-            } else if (!state.library && state.row == 2 && state.col < inputIds.size()) {
+            } else if (state.page() == 0 && state.row == 2 && state.col < inputIds.size()) {
                 okDown = false;
                 int input = state.col;
                 contextMenu(state.inputs.get(input), new String[]{"Cambiar nombre"}, i -> {
@@ -1738,6 +2006,7 @@ public class MainActivity extends Activity {
         };
 
         private void cancelConfirm() {
+            launchPress.to(0, 120);
             okDown = false;
             handler.removeCallbacks(holdConfirm);
         }
@@ -1745,6 +2014,7 @@ public class MainActivity extends Activity {
         @Override public void onWindowFocusChanged(boolean focused) {
             super.onWindowFocusChanged(focused);
             if (!focused) cancelConfirm();
+            else invalidate();
         }
         private String iconMode = "lisos";
         private String lastIcon, lastKey;
@@ -1759,29 +2029,61 @@ public class MainActivity extends Activity {
 
         private final Motion page = new Motion(1), tab = new Motion(0), tabFocus = new Motion(0);
         private final Motion focus = new Motion(1), cards = new Motion(1), catalog = new Motion(1);
+        private final Motion minute = new Motion(1);
+        private String displayedTime;
+        private final Runnable ambientFrame = this::drawAmbientFrame;
+        private void drawAmbientFrame() {
+            framePending = false;
+            if (foreground && hasWindowFocus() && isShown() && !focus.running()
+                    && !page.running() && !haloStrength.running() && !homeScroll.running()) super.invalidate();
+        }
+
+        void pauseDrawing() {
+            removeCallbacks(ambientFrame);
+            removeCallbacks(releaseHalo);
+            framePending = false;
+            cancelConfirm();
+            launchPress.snap(0);
+            haloStrength.snap(0);
+            hadFocusHalo = false;
+        }
+
+        void resumeDrawing() {
+            iconMode = prefs().getString("icons", "lisos");
+            invalidate();
+        }
+        private boolean framePending;
+
+        private void scheduleAmbientFrame() {
+            if (!foreground || framePending || !isShown() || !hasWindowFocus()) return;
+            framePending = true;
+            postOnAnimationDelayed(ambientFrame, 190);
+        }
+
         private final Motion weather = new Motion(1), player = new Motion(1), homeScroll = new Motion(0);
         private int lastFocus = Integer.MIN_VALUE, lastCatalogPage, lastCardsPage, lastWeather;
         private boolean hadCards, hadTrack;
         private final Motion backdrop = new Motion(1), favoriteColor = new Motion(1);
         private String tintedFavorite;
-        private final Motion haloX = new Motion(128), haloStrength = new Motion(0);
+        private final Motion haloX = new Motion(128), haloY = new Motion(0), haloStrength = new Motion(0);
         private boolean hadFocusHalo;
+        private final Runnable releaseHalo = () -> haloStrength.to(0, 1550);
         private final Paint backdropPaint = new Paint(Paint.DITHER_FLAG);
-        private Bitmap backdropPoster;
+        private PosterArt backdropPoster;
         private Shader previousBackdrop, currentBackdrop;
         private float backdropTop;
 
         @Override public void ambientBackdrop(float cardTop) {
-            Bitmap poster = null;
+            PosterArt poster = null;
             if (Ui.State.mediaRow(state.row) && state.col >= 0 && state.col < state.media(state.row).size()) {
                 Ui.Program item = state.media(state.row).get(state.col);
-                if (!item.image.isEmpty()) poster = images.get(item.pkg + "|" + item.image);
+                poster = images.get(item.pkg + "|" + item.image);
             }
             if (poster != backdropPoster || cardTop != backdropTop) {
                 if (backdrop.value >= .5f) previousBackdrop = currentBackdrop;
                 backdropPoster = poster;
                 backdropTop = cardTop;
-                currentBackdrop = poster == null ? null : backdropShader(poster, cardTop);
+                currentBackdrop = poster == null ? null : backdropShader(poster.accent, cardTop);
                 if (ValueAnimator.areAnimatorsEnabled()) backdrop.reveal(330);
                 else backdrop.snap(1);
             }
@@ -1791,11 +2093,10 @@ public class MainActivity extends Activity {
             drawBackdrop(currentBackdrop, opacity * backdrop.value);
         }
 
-        private Shader backdropShader(Bitmap poster, float top) {
+        private int posterTint(Bitmap poster) {
             float[] hsv = new float[3];
             double hueX = 0, hueY = 0, weightSum = 0;
-            // Solo la parte superior de la portada aporta color: abajo está el sombreado del título.
-            for (int row = 1; row <= 4; row++) {
+            for (int row = 1; row <= 7; row++) {
                 for (int column = 1; column <= 8; column++) {
                     int pixel = poster.getPixel(column * poster.getWidth() / 9,
                             row * poster.getHeight() / 8);
@@ -1810,7 +2111,10 @@ public class MainActivity extends Activity {
             float hue = (float) ((Math.toDegrees(Math.atan2(hueY, hueX)) + 360) % 360);
             float saturation = (float) (.44 * Math.min(1, Math.hypot(hueX, hueY) /
                     Math.max(2, weightSum)));
-            int tint = Color.HSVToColor(new float[] {hue, saturation, .80f});
+            return Color.HSVToColor(new float[] {hue, saturation, .80f});
+        }
+
+        private Shader backdropShader(int tint, float top) {
             int rgb = tint & 0x00FFFFFF;
 
             RadialGradient fade = new RadialGradient(0, 0, 1,
@@ -1836,6 +2140,8 @@ public class MainActivity extends Activity {
 
             Motion(float initial) { snap(initial); }
 
+            boolean running() { return animator != null && animator.isRunning(); }
+
             void snap(float end) {
                 if (animator != null) animator.cancel();
                 value = target = end;
@@ -1847,10 +2153,16 @@ public class MainActivity extends Activity {
                 target = end;
                 animator = ValueAnimator.ofFloat(value, end);
                 animator.setDuration(duration);
-                animator.setInterpolator(new android.view.animation.PathInterpolator(.23f, 1, .32f, 1));
+                animator.setInterpolator(this == haloStrength ? new android.view.animation.AccelerateDecelerateInterpolator()
+                        : this == minute ? new android.view.animation.LinearInterpolator()
+                        : new android.view.animation.PathInterpolator(.23f, 1, .32f, 1));
                 animator.addUpdateListener(a -> {
                     value = (Float) a.getAnimatedValue();
-                    postInvalidateOnAnimation();
+                    if (this != haloStrength && this != haloX && this != haloY && this != minute
+                            && this != tab && this != tabFocus && this != weather && this != player)
+                        rowsDirty = true;
+                    // ValueAnimator ya entrega el cambio en el pulso del compositor.
+                    Screen.super.invalidate();
                 });
                 animator.start();
             }
@@ -1861,24 +2173,27 @@ public class MainActivity extends Activity {
             }
         }
 
-        void showPage(boolean library) {
-            if (state.library == library) return;
-            state.library = library;
-            if (library) {
+        void showPage(int next) {
+            int previous = state.page();
+            if (previous == next) return;
+            state.library = next == 1;
+            state.forecastPage = next == 2;
+            if (state.forecastPage && !state.weatherLoading) network();
+            if (next != 0) {
                 backdrop.snap(1);
                 backdropPoster = null;
                 previousBackdrop = currentBackdrop = null;
                 backdropPaint.setShader(null);
             }
-            state.pageDirection = library ? 1 : -1;
-            tab.to(library ? 1 : 0, 240);
-            page.reveal(240);
+            state.pageDirection = Integer.compare(next, previous);
+            tab.to(next, 240);
+            page.reveal(300);
             invalidate();
         }
 
         private void updateMotion() {
-            int header = state.library ? state.libraryTab : state.row == 0 ? state.col : -1;
-            boolean tabSelected = header == 0 || header == 1;
+            int header = state.headerColumn();
+            boolean tabSelected = header >= 0 && header < 3;
             int selection = state.library ? 10000 + (header < 0 ? state.index : 1000 + header)
                     : 100 * state.row + state.col;
             int catalogPage = state.index / Navigation.PAGE;
@@ -1888,11 +2203,11 @@ public class MainActivity extends Activity {
             boolean hasTrack = state.track != null;
             boolean first = lastFocus == Integer.MIN_VALUE;
             float scrollTarget = Ui.homeScrollTarget(state);
-            if (first || state.library || !ValueAnimator.areAnimatorsEnabled()) homeScroll.snap(scrollTarget);
+            if (first || state.page() != 0 || !ValueAnimator.areAnimatorsEnabled()) homeScroll.snap(scrollTarget);
             else homeScroll.to(scrollTarget, 260);
             state.homeOffset = homeScroll.value;
 
-            String favorite = !state.library && state.row == 1 && state.col < state.apps.size()
+            String favorite = state.page() == 0 && state.row == 1 && state.col < state.apps.size()
                     ? state.apps.get(state.col) : null;
             if (!Objects.equals(tintedFavorite, favorite)) {
                 state.previousFavorite = tintedFavorite;
@@ -1900,29 +2215,37 @@ public class MainActivity extends Activity {
                 if (first || state.library || !ValueAnimator.areAnimatorsEnabled()) favoriteColor.snap(1);
                 else favoriteColor.reveal(165);
             }
-            boolean focusHalo = state.background == Ui.State.FOCUS_HALO && favorite != null;
+            boolean catalogFocus = state.library && header < 0 && !state.catalog.isEmpty();
+            boolean animateHalo = foreground && state.dynamicBackground && ValueAnimator.areAnimatorsEnabled();
+            state.haloTime = animateHalo ? SystemClock.uptimeMillis() : -1;
+            boolean focusHalo = animateHalo && (catalogFocus || (state.page() == 0 && state.row == 1));
             if (focusHalo && (selection != lastFocus || !hadFocusHalo)) {
-                float center = 128 + state.col * 136f;
-                if (!ValueAnimator.areAnimatorsEnabled()) {
-                    haloX.snap(center);
-                    haloStrength.snap(.35f);
+                float center = catalogFocus ? Ui.libraryX(state.index) + 48 : 128 + state.col * 136f;
+                float centerY = Ui.haloCenterY(state);
+                if (haloStrength.value > 0) {
+                    haloX.to(center, 300);
+                    haloY.to(centerY, 300);
                 } else {
-                    if (hadFocusHalo) haloX.to(center, 340);
-                    else haloX.snap(center);
-                    haloStrength.snap(1);
-                    haloStrength.to(0, 2600);
+                    haloX.snap(center);
+                    haloY.snap(centerY);
                 }
-            } else if (!focusHalo && hadFocusHalo) {
-                haloStrength.snap(0);
+                removeCallbacks(releaseHalo);
+                haloStrength.to(1, 620);
+                postDelayed(releaseHalo, 1250);
+            } else if (!animateHalo || (!focusHalo && hadFocusHalo)) {
+                removeCallbacks(releaseHalo);
+                if (animateHalo) haloStrength.to(0, 900);
+                else if (haloStrength.value != 0 || haloStrength.target != 0) haloStrength.snap(0);
             }
             hadFocusHalo = focusHalo;
             state.haloX = haloX.value;
+            state.haloY = haloY.value;
             state.haloStrength = haloStrength.value;
             state.favoriteTint = favoriteColor.value;
             if (state.favoriteTint == 1) state.previousFavorite = null;
 
             if (first || !ValueAnimator.areAnimatorsEnabled()) {
-                tab.snap(state.library ? 1 : 0);
+                tab.snap(state.page());
                 tabFocus.snap(tabSelected ? 1 : 0);
                 page.snap(1);
                 focus.snap(1);
@@ -1930,7 +2253,7 @@ public class MainActivity extends Activity {
                 cards.snap(1);
                 weather.snap(1);
                 player.snap(1);
-                if (first && ValueAnimator.areAnimatorsEnabled()) page.reveal(240);
+                if (first && ValueAnimator.areAnimatorsEnabled()) page.reveal(300);
             } else {
                 tabFocus.to(tabSelected ? 1 : 0, 120);
                 if (selection != lastFocus) focus.reveal(120);
@@ -1938,12 +2261,12 @@ public class MainActivity extends Activity {
                     state.libraryDirection = Integer.compare(catalogPage, lastCatalogPage);
                     catalog.reveal(180);
                 }
-                if (hasCards && (!hadCards || cardsPage != lastCardsPage) && !state.library) {
+                if (hasCards && (!hadCards || cardsPage != lastCardsPage) && state.page() == 0) {
                     state.cardsDirection = hadCards ? Integer.compare(cardsPage, lastCardsPage) : 0;
                     cards.reveal(200);
                 }
-                if (weatherMode != lastWeather && !state.library) weather.reveal(200);
-                if (hasTrack && !hadTrack && !state.library) player.reveal(200);
+                if (weatherMode != lastWeather && state.page() == 0) weather.reveal(200);
+                if (hasTrack && !hadTrack && state.page() == 0) player.reveal(200);
             }
             lastFocus = selection;
             lastCatalogPage = catalogPage;
@@ -1955,14 +2278,31 @@ public class MainActivity extends Activity {
             state.tabFocus = tabFocus.value;
             state.pageReveal = page.value;
             state.focusReveal = focus.value;
+            state.launchPress = launchPress.value;
             state.libraryReveal = catalog.value;
             state.cardsReveal = cards.value;
+            boolean visible = state.page() == 0 && state.homeOffset < 200
+                    && hasWindowFocus() && ValueAnimator.areAnimatorsEnabled();
+            state.ambientMs = visible ? SystemClock.uptimeMillis() : -1;
+            if ((visible || (state.forecastPage && ValueAnimator.areAnimatorsEnabled())) && !state.weather.isEmpty()) scheduleAmbientFrame();
+            if (!state.time.equals(displayedTime)) {
+                if (visible && state.track == null && displayedTime != null) {
+                    Ui.prepareMinute(state, displayedTime);
+                    minute.reveal(state.clockStyle == 0 ? 1000 : state.clockStyle == 1 ? 540 : 760);
+                } else minute.snap(1);
+                displayedTime = state.time;
+            }
+            state.minuteReveal = minute.value;
             state.weatherReveal = weather.value;
             state.playerReveal = player.value;
         }
 
         @Override protected void onDetachedFromWindow() {
-            tab.snap(state.library ? 1 : 0);
+            removeCallbacks(ambientFrame);
+            framePending = false;
+            if (rows != null) rows.clear();
+            minute.snap(1);
+            tab.snap(state.page());
             tabFocus.snap(tabFocus.target);
             page.snap(1);
             focus.snap(1);
@@ -1973,6 +2313,8 @@ public class MainActivity extends Activity {
             backdrop.snap(1);
             homeScroll.snap(0);
             favoriteColor.snap(1);
+            removeCallbacks(releaseHalo);
+            haloY.snap(0);
             haloX.snap(128);
             haloStrength.snap(0);
             hadFocusHalo = false;
@@ -2002,16 +2344,85 @@ public class MainActivity extends Activity {
             canvas.restore();
         }
 
+        private final android.util.LruCache<Integer, Bitmap> weatherIcons = new android.util.LruCache<>(24);
+
+        private void forecastIcon(int code, boolean day, float x, float y, float scale) {
+            if (scale < .5f) {
+                int key = code*4 + (day ? 2 : 0) + (state.light ? 1 : 0);
+                Bitmap icon = weatherIcons.get(key);
+                if (icon == null) {
+                    icon = Bitmap.createBitmap(104, 104, Bitmap.Config.ARGB_8888);
+                    Canvas target = canvas;
+                    canvas = new Canvas(icon);
+                    canvas.translate(52, 52);
+                    canvas.scale(.65f, .65f);
+                    canvas.translate(-(18 + 82 * (34f/3)), -Ui.HERO_CENTER);
+                    Ui.weatherIcon(this, code, day, state.light, -1);
+                    canvas = target;
+                    weatherIcons.put(key, icon);
+                }
+                fill(Color.WHITE);
+                paint.setFilterBitmap(true);
+                float r = 80 * scale;
+                canvas.drawBitmap(icon, null, box(x-r, y-r, 2*r, 2*r), paint);
+                return;
+            }
+            canvas.save();
+            canvas.translate(x, y);
+            canvas.scale(scale, scale);
+            canvas.translate(-(18 + 82 * (34f/3)), -Ui.HERO_CENTER);
+            Ui.weatherIcon(this, code, day, state.light, ValueAnimator.areAnimatorsEnabled() ? SystemClock.uptimeMillis() : -1);
+            canvas.restore();
+        }
+
+        @Override public void drawForecast() {
+            int fg = Ui.FG, grey = Ui.GREY;
+            Forecast f = forecast;
+            String city = state.city.isEmpty() ? "TIEMPO" : state.city;
+            text(Ui.fit(this, city, 26, G.DOT_BOLD, 560), 68, 148, 26, G.DOT_BOLD, grey);
+            if (f == null) {
+                String hint = !state.weatherConfigured ? "Pulsa OK en Tiempo para elegir una ciudad"
+                        : state.weatherLoading ? "Cargando previsión…" : "Sin previsión · Pulsa OK en Tiempo para reintentar";
+                text(hint, 68, 224, 26, G.SANS, fg);
+                forecastIcon(3, true, 1100, 214, 1.35f);
+                return;
+            }
+            if (state.clockStyle == 0) text(state.weather, 64, 253, 112, G.DOT, fg);
+            else clocks.draw(canvas, state.weather, state.clockStyle, 68, 253, 78.4f, fg);
+            text("Sensación térmica  " + f.feels + "    ·    Lluvia  " + f.rain, 68, 296, 21, G.SANS, grey);
+            text("Máxima    " + f.high + "      Mínima    " + f.low, 580, 199, 22, G.SANS, fg);
+            text("Amanecer    " + f.sunrise + "      Atardecer    " + f.sunset, 580, 249, 19, G.SANS, grey);
+            forecastIcon(state.weatherCode, state.daylight, 1150, 209, 1.42f);
+            text("PRÓXIMAS HORAS", 68, 362, 21, G.DOT_BOLD, grey);
+            int i = 0;
+            for (Forecast.Period h : f.hours) {
+                float x = 68 + 207*i++;
+                text(h.label, x, 409, 19, G.SANS, grey);
+                forecastIcon(h.code, h.daylight, x+30, 456, .43f);
+                text(h.high, x+72, 459, 30, G.SANS, fg);
+                text(h.rain, x+73, 486, 17, G.SANS, grey);
+            }
+            text("PRÓXIMOS DÍAS", 68, 556, 21, G.DOT_BOLD, grey);
+            i = 0;
+            for (Forecast.Period d : f.days) {
+                float x = 68 + 248*i++;
+                text(d.label, x, 603, 21, G.SANS, fg);
+                forecastIcon(d.code, true, x+35, 656, .49f);
+                text(d.high, x+83, 653, 26, G.SANS, fg);
+                text(d.low, x+147, 653, 22, G.SANS, grey);
+                text(d.rain, x+84, 682, 17, G.SANS, grey);
+            }
+            text("Open-Meteo", 1172, 725, 15, G.SANS, grey);
+        }
+
         @Override protected void onDraw(Canvas c) {
             canvas = c;
-            c.drawColor(Ui.theme(state.light));
+            if ((long)getWidth()*Ui.HEIGHT != (long)getHeight()*Ui.WIDTH) c.drawColor(Ui.theme(state.light));
             float s = Math.min(getWidth() / (float) Ui.WIDTH, getHeight() / (float) Ui.HEIGHT);
             c.save();
             c.translate((getWidth() - Ui.WIDTH*s)/2, (getHeight() - Ui.HEIGHT*s)/2);
             c.scale(s, s);
-            iconMode = prefs().getString("icons", "lisos");
             state.originalIcons = "originales".equals(iconMode);
-            state.background = backgroundStyle();
             updateMotion();
             Ui.draw(this, state);
             if (state.posterLoading || state.iconLoading) animateLoading();
@@ -2020,6 +2431,17 @@ public class MainActivity extends Activity {
 
         @Override public boolean onKeyDown(int code, KeyEvent e) {
             pendingProgramFocus = null;
+            if (code == KeyEvent.KEYCODE_INFO && !state.moving) {
+                if (e.getRepeatCount() == 0) {
+                    cancelConfirm();
+                    if (state.forecastPage) onBackPressed();
+                    else {
+                        state.libraryTab = 2;
+                        showPage(2);
+                    }
+                }
+                return true;
+            }
             if (state.moving) {
                 int step = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
                 int to = state.col + step;
@@ -2032,12 +2454,11 @@ public class MainActivity extends Activity {
                 if (step != 0) return true;
                 if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) drop();
             }
-            int row = state.row, col = state.col;
             if (code == KeyEvent.KEYCODE_BUTTON_Y) {
-                if (e.getRepeatCount() == 0) { drop(); openLibrary(false); }
+                if (e.getRepeatCount() == 0) { drop(); openLibrary(); }
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_MENU && !state.library) {
+            if (code == KeyEvent.KEYCODE_MENU && state.page() == 0) {
                 if (e.getRepeatCount() == 0) { drop(); handler.post(MainActivity.this::options); }
                 return true;
             }
@@ -2045,6 +2466,10 @@ public class MainActivity extends Activity {
                 if (e.getRepeatCount() == 0) {
                     cancelConfirm();
                     okDown = true;
+                    if (ValueAnimator.areAnimatorsEnabled() && !state.moving &&
+                            ((state.library && state.libraryTab < 0 && !state.catalog.isEmpty())
+                            || (state.page() == 0 && state.row == 1 && state.col < state.apps.size())))
+                        launchPress.to(1, 125);
                     okDownTime = e.getDownTime();
                     handler.postAtTime(holdConfirm, okDownTime + android.view.ViewConfiguration.getLongPressTimeout());
                 } else if (e.isLongPress()) {
@@ -2058,13 +2483,12 @@ public class MainActivity extends Activity {
             if (dx == 0 && dy == 0) return super.onKeyDown(code, e);
             cancelConfirm();
             Navigation.move(state, dx, dy);
-            if (dx != 0 && state.library && state.libraryTab == 0) {
-                showPage(false);
-                state.row = 0;
-                state.col = 0;
-            } else if (dx != 0 && !state.library && state.row == 0 && state.col == 1) {
-                openLibrary(true);
-                return true;
+            int destination = state.headerColumn();
+            if (dx != 0 && destination >= 0 && destination < 3) {
+                if (destination == 0) {
+                    state.row = state.col = 0;
+                } else state.libraryTab = destination;
+                showPage(destination);
             }
             logFocus();
             invalidate();
@@ -2075,7 +2499,16 @@ public class MainActivity extends Activity {
             if (isConfirm(code)) {
                 boolean pressed = okDown && !e.isCanceled() && e.getDownTime() == okDownTime;
                 cancelConfirm();
-                if (pressed && state.library) {
+                if (pressed && state.forecastPage) {
+                    if (state.libraryTab == 2) {
+                        if (!state.weatherConfigured) edit("location", "Ciudad para Open-Meteo (vacía para desactivar)");
+                        else if (forecast == null && !state.weatherLoading) {
+                            lastWeather = 0;
+                            network();
+                            invalidate();
+                        }
+                    } else pressHeader(state.libraryTab);
+                } else if (pressed && state.library) {
                     if (state.libraryTab < 0) libraryPress(false);
                     else if (state.libraryTab == 1) {
                         Navigation.move(state, 0, 1);
@@ -2107,87 +2540,113 @@ public class MainActivity extends Activity {
             fill(color);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(width);
-            if (dashed) paint.setPathEffect(new DashPathEffect(new float[] {5, 4}, 0));
+            if (dashed) paint.setPathEffect(dashes);
             if (!dashed) { canvas.drawRoundRect(box(x, y, w, h), r, r, paint); return; }
-            Path p = new Path();
-            p.addRoundRect(box(x, y, w, h), r, r, Path.Direction.CW);
-            canvas.drawPath(p, paint);
+            dashedOutline.rewind();
+            dashedOutline.addRoundRect(box(x, y, w, h), r, r, Path.Direction.CW);
+            canvas.drawPath(dashedOutline, paint);
         }
 
         @Override public void circle(float cx, float cy, float r, int color) {
-            fill(color);
-            canvas.drawCircle(cx, cy, r, paint);
+            circlePaint.setColor(color);
+            canvas.drawCircle(cx, cy, r, circlePaint);
         }
 
-        private Shader lightWash, darkWash;
+        private Bitmap baseLayer;
+        private boolean baseLight;
 
         @Override public void homeLighting(boolean light) {
-            if (lightWash == null) {
-                lightWash = ovalLight(0xBFFFFFFF, 672, 138, 850, 455);
-                darkWash = ovalLight(0xFF28282A, 672, 138, 850, 455);
+            // La luz y la trama son estáticas. Una sola textura opaca sustituye a tres pasadas.
+            if (baseLayer == null || baseLight != light) {
+                baseLight = light;
+                baseLayer = Bitmap.createBitmap(Ui.WIDTH, Ui.HEIGHT, Bitmap.Config.ARGB_8888);
+                Canvas bg = new Canvas(baseLayer);
+                bg.drawColor(Ui.BG);
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+                p.setShader(ovalLight(light ? 0xBFFFFFFF : 0xFF28282A, 672, 138, 850, 455));
+                bg.drawRect(0, 0, Ui.WIDTH, Ui.HEIGHT, p);
+                p.setShader(null);
+                int rgb = (light ? Ui.DOTS : 0xFF37373B) & 0xFFFFFF;
+                int[] levels = light ? new int[]{136,97,41,12} : new int[]{170,133,67,25};
+                for (int j = 0; j < levels.length; j++) levels[j] = (levels[j]<<24) | rgb;
+                p.setShader(new LinearGradient(0, 0, 0, Ui.HEIGHT, levels,
+                        new float[]{0,.27f,.52f,1}, Shader.TileMode.CLAMP));
+                for (int y = 16; y < Ui.HEIGHT; y += 34)
+                    for (int x = 18; x < Ui.WIDTH; x += 34) bg.drawCircle(x,y,1.6f,p);
+                baseLayer.setHasAlpha(false);
             }
-            drawSurface(light ? lightWash : darkWash);
-        }
-
-        @Override public void matrixPulse(boolean light) {
-            boolean moving = hasWindowFocus() && ValueAnimator.areAnimatorsEnabled();
-            double phase = moving ? (SystemClock.uptimeMillis() % 16000) * (2 * Math.PI / 16000) : 0;
-            float peak = 666 + 484 * (float) Math.sin(phase);
-            int neutral = light ? 0x00343438 : 0x00C3C3CA;
             fill(Color.WHITE);
-            for (int col = 0; col < 39; col++) {
-                float x = 18 + col * 34;
-                float distance = Math.abs(x - peak);
-                if (distance > 285) continue;
-                float strength = 1 - distance / 285;
-                float ridge = 202 + 82 * (float) Math.sin(x / 190 + phase);
-                for (int row = 2; row <= 13; row++) {
-                    float y = 16 + row * 34;
-                    float falloff = Math.max(0, 1 - Math.abs(y - ridge) / 160);
-                    float glow = strength * strength * falloff * falloff;
-                    if (glow < .025f) continue;
-                    boolean crest = Math.abs(y - ridge) < 17 && distance < 92;
-                    int alpha = Math.round(glow * (crest ? 130 : light ? 108 : 132));
-                    paint.setColor((alpha << 24) | (crest ? 0x00F33732 : neutral));
-                    canvas.drawCircle(x, y, 1.6f + glow * 2.45f, paint);
-                }
-            }
-            if (moving) postInvalidateDelayed(80);
+            paint.setFilterBitmap(true);
+            canvas.drawBitmap(baseLayer, null, box(0, 0, Ui.WIDTH, Ui.HEIGHT), paint);
         }
 
-        @Override public void matrixHalo(int style, boolean light, float focusX, float focusY,
-                                         float strength, int weatherTint, float scroll) {
-            boolean moving = hasWindowFocus() && ValueAnimator.areAnimatorsEnabled();
-            float x, y, rx, ry, intensity;
-            int ink = light ? 0x404044 : 0xC4C4CA;
-            boolean loops = style != Ui.State.FOCUS_HALO;
-            if (style == Ui.State.FLOATING) {
-                double phase = moving ? (SystemClock.uptimeMillis() % 25000) * (2 * Math.PI / 25000) : 0;
-                x = 672 + 355 * (float) Math.sin(phase);
-                y = 187 + 35 * (float) Math.cos(phase);
-                rx = 298;
-                ry = 146;
-                intensity = light ? 58 : 66;
-            } else if (style == Ui.State.FOCUS_HALO) {
-                x = focusX;
-                y = focusY;
-                rx = 208;
-                ry = 107;
-                intensity = strength * (light ? 61 : 73);
-            } else {
-                double phase = moving ? (SystemClock.uptimeMillis() % 7000) * (2 * Math.PI / 7000) : 0;
-                float breath = .5f + .5f * (float) Math.cos(phase);
-                x = 955;
-                y = 214;
-                rx = 139 + 51 * breath;
-                ry = 92 + 35 * breath;
-                intensity = (light ? 61 : 79) * (.55f + .45f * breath);
-                ink = weatherTint & 0xFFFFFF;
+        @Override public void homeGrid(float x0, float y0, float step, float r, int color, boolean light) {
+            // Ya está en baseLayer.
+        }
+
+        private final Bitmap[] washes = new Bitmap[2];
+        private final int[] washColors = new int[2];
+
+        @Override public void ambientLights(boolean light, long time, int primary, int secondary) {
+            long ms = Math.max(0, time);
+            double a = (ms % 55000) * (2 * Math.PI / 55000);
+            double b = (ms % 83000) * (2 * Math.PI / 83000);
+            wash(0, primary, light ? 20 : 17, 672 + 460 * (float)Math.sin(a),
+                    275 + 154 * (float)Math.cos(a), 590, 414);
+            wash(1, secondary, light ? 15 : 12, 672 + 490 * (float)Math.cos(b),
+                    365 + 182 * (float)Math.sin(b), 495, 390);
+            if (time >= 0) scheduleAmbientFrame();
+        }
+
+        private void wash(int index, int tint, int alpha, float x, float y, float rx, float ry) {
+            int color = (alpha << 24) | (tint & 0xFFFFFF);
+            if (washes[index] == null || washColors[index] != color) {
+                washColors[index] = color;
+                Bitmap bitmap = Bitmap.createBitmap(224, 160, Bitmap.Config.ARGB_8888);
+                Paint p = new Paint(Paint.DITHER_FLAG);
+                p.setShader(ovalLight(color, 112, 80, 112, 80));
+                new Canvas(bitmap).drawRect(0, 0, 224, 160, p);
+                washes[index] = bitmap;
             }
-            if (loops) intensity *= Math.max(0, 1 - scroll / 170);
+            fill(Color.WHITE);
+            paint.setFilterBitmap(true);
+            canvas.drawBitmap(washes[index], null, box(x-rx, y-ry, 2*rx, 2*ry), paint);
+        }
+
+        @Override public void solarHalo(boolean light, float x, float y, int tint, float scroll, float focus) {
+            float intensity = ((light ? 85 : 103) + 28 * focus) * Math.max(.45f, 1 - scroll / 360);
+            if (state.forecastPage && forecast != null) {
+                int code = state.weatherCode;
+                if (code >= 51) {
+                    boolean snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+                    int period = snow ? 5200 : 2700;
+                    float fall = Math.max(0, state.haloTime) % period / (float)period;
+                    for (int i = 0; i < 6; i++) {
+                        float t = (fall + i * .38197f) % 1;
+                        float opacity = (float)Math.sin(t * Math.PI);
+                        haloDots(710 + 112*i - 48*t, 80 + 295*t, snow ? 62 : 34, 72,
+                                opacity * intensity, snow ? 0x91ADC2 : 0x608DC6);
+                    }
+                } else if (code <= 2 && state.daylight) {
+                    float wave = (float)Math.sin((Math.max(0, state.haloTime)%5200)*Math.PI/2600);
+                    haloDots(1150, 209, 285 + 48*wave, 175 + 32*wave, intensity, 0xEE854D);
+                } else haloDots(x, y, 390, 150, intensity, 0x8294AE);
+            } else haloDots(x, y, 385 - 155 * focus, 188 - 58 * focus, intensity, tint & 0xFFFFFF);
+        }
+
+        // Agrupar por opacidad limita las órdenes de dibujo aunque el halo cubra cientos de puntos.
+        private final int[] dotCounts = new int[24];
+        private final float[][] dotPositions = new float[24][2 * (Ui.WIDTH/34 + 1) * (Ui.HEIGHT/34 + 1)];
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        {
+            dotPaint.setStrokeWidth(3.2f);
+            dotPaint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        private void haloDots(float x, float y, float rx, float ry, float intensity, int ink) {
             if (intensity < 1) return;
-            fill(Color.WHITE);
-            for (float dy = 16; dy <= 443; dy += 34) {
+            Arrays.fill(dotCounts, 0);
+            for (float dy = 16; dy < Ui.HEIGHT; dy += 34) {
                 float ny = (dy - y) / ry;
                 if (Math.abs(ny) >= 1) continue;
                 for (float dx = 18; dx < Ui.WIDTH; dx += 34) {
@@ -2195,11 +2654,19 @@ public class MainActivity extends Activity {
                     float falloff = 1 - nx * nx - ny * ny;
                     if (falloff <= 0) continue;
                     float glow = falloff * falloff;
-                    paint.setColor((Math.round(intensity * glow) << 24) | ink);
-                    canvas.drawCircle(dx, dy, 1.6f + .85f * glow, paint);
+                    int bucket = Math.round(glow * (dotCounts.length - 1));
+                    if (bucket == 0) continue;
+                    int at = dotCounts[bucket];
+                    dotPositions[bucket][at] = dx;
+                    dotPositions[bucket][at+1] = dy;
+                    dotCounts[bucket] += 2;
                 }
             }
-            if (moving && loops) postInvalidateDelayed(80);
+            for (int i=1; i<dotCounts.length; i++) {
+                if (dotCounts[i] == 0) continue;
+                dotPaint.setColor((Math.round(intensity*i/(dotCounts.length-1)) << 24) | ink);
+                canvas.drawPoints(dotPositions[i], 0, dotCounts[i], dotPaint);
+            }
         }
 
         private Shader ovalLight(int center, float cx, float cy, float rx, float ry) {
@@ -2215,7 +2682,6 @@ public class MainActivity extends Activity {
         }
 
         private BitmapShader dots;
-        private Shader fadedDots;
         private int dotColor;
 
         private void prepareDots(float x0, float y0, float step, float r, int color) {
@@ -2224,25 +2690,12 @@ public class MainActivity extends Activity {
             fill(color);
             new Canvas(tile).drawCircle(x0, y0, r, paint);
             dots = new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
-            fadedDots = null;
             dotColor = color;
         }
 
         @Override public void grid(float x0, float y0, float step, float r, int color) {
             prepareDots(x0, y0, step, r, color);
             drawSurface(dots);
-        }
-
-        @Override public void homeGrid(float x0, float y0, float step, float r, int color, boolean light) {
-            prepareDots(x0, y0, step, r, light ? color : 0xFF37373B);
-            if (fadedDots == null) {
-                int[] opacity = light ? new int[]{0x88000000, 0x61000000, 0x29000000, 0x0C000000}
-                        : new int[]{0xAA000000, 0x85000000, 0x43000000, 0x19000000};
-                Shader mask = new LinearGradient(0, 0, 0, Ui.HEIGHT, opacity,
-                        new float[]{0, .27f, .52f, 1}, Shader.TileMode.CLAMP);
-                fadedDots = new ComposeShader(dots, mask, PorterDuff.Mode.DST_IN);
-            }
-            drawSurface(fadedDots);
         }
 
         private void drawSurface(Shader shader) {
@@ -2265,29 +2718,70 @@ public class MainActivity extends Activity {
             canvas.drawText(s, x, y, paint);
         }
 
+        @Override public float displayWidth(String value, int style, float height) {
+            return ClockFaces.width(value, style, height);
+        }
+
+        @Override public float styledClock(String time, int style, float left, float baseline, float height, int color) {
+            return clocks.draw(canvas, time, style, left, baseline, height, color);
+        }
+
+        @Override public float animatedClock(Ui.State s, float left, float baseline, float height, int color) {
+            return clocks.drawTime(canvas, s.time, s.previousTime, s.minuteReveal, s.clockStyle,
+                    left, baseline, height, color);
+        }
+
+        private final Path digitMask = new Path();
+
+        @Override public void clockDigit(String digit, float x, float baseline, float size,
+                                         int color, int[] dots, int count) {
+            // Doto 900: cada celda mide 0,1 em. Recortar por los huecos conserva el glifo original.
+            float step = size / 10f;
+            digitMask.rewind();
+            for (int n = 0; n < count; n++) {
+                float left = x + dots[n] % 5 * step;
+                float top = baseline - (7 - dots[n] / 5) * step;
+                digitMask.addRect(left, top, left + step, top + step, Path.Direction.CW);
+            }
+            canvas.save();
+            canvas.clipPath(digitMask);
+            text(digit, x, baseline, size, G.DOT, color);
+            canvas.restore();
+        }
+
         @Override public float measure(String s, float size, int font) {
             paint.setTextSize(size);
             paint.setTypeface(fonts[font]);
             return paint.measureText(s);
         }
 
-        @Override public boolean poster(Ui.Program item, float x, float y, float width, float height) {
-            return poster(item, x, y, width, height, true);
+        @Override public int posterAccent(Ui.Program item) {
+            PosterArt art = images.get(item.pkg + "|" + item.image);
+            return art == null ? 0 : art.accent;
         }
 
-        @Override public boolean poster(Ui.Program item, float x, float y, float width, float height, boolean selected) {
+        @Override public void posterGlow(Ui.Program item, float x, float y, float opacity) {
+            PosterArt art = images.get(item.pkg + "|" + item.image);
+            if (art == null) return;
+            fill(Color.WHITE);
+            paint.setAlpha(Math.round(255 * opacity));
+            paint.setFilterBitmap(true);
+            canvas.drawBitmap(art.glow, null, box(x - 20, y - 16, Ui.CARD_WIDTH + 40, Ui.CARD_HEIGHT + 40), paint);
+        }
+
+        @Override public boolean poster(Ui.Program item, float x, float y, float width, float height) {
             if (item.image.isEmpty()) return false;
             String key = item.pkg + "|" + item.image;
-            Bitmap bitmap = images.get(key);
+            PosterArt bitmap = images.get(key);
             if (bitmap == null) {
                 if (failedPosters.contains(key)) return false;
                 if (requested.add(key)) {
-                    int version = suggestionGeneration;
                     posters.execute(() -> {
                         Bitmap raw = Suggestions.artwork(MainActivity.this, item);
-                        Bitmap image = raw == null ? null : posterBitmap(raw, width, height);
+                        Bitmap poster = raw == null ? null : posterBitmap(raw);
+                        PosterArt image = poster == null ? null : new PosterArt(poster, posterTint(poster));
                         handler.post(() -> {
-                            if (version != suggestionGeneration) return;
+                            if (isDestroyed()) return;
                             if (image == null) failedPosters.add(key);
                             else images.put(key, image);
                             requested.remove(key);
@@ -2299,13 +2793,7 @@ public class MainActivity extends Activity {
             }
             fill(0xFFFFFFFF);
             paint.setFilterBitmap(true);
-            if (!selected) {
-                ColorMatrix matrix = new ColorMatrix();
-                matrix.setSaturation(0.18f);
-                paint.setColorFilter(new ColorMatrixColorFilter(matrix));
-            }
-            canvas.drawBitmap(bitmap, null, box(x, y, width, height), paint);
-            paint.setColorFilter(null);
+            canvas.drawBitmap(bitmap.image, null, box(x, y, width, height), paint);
             return true;
         }
 
@@ -2348,6 +2836,27 @@ public class MainActivity extends Activity {
             canvas.drawBitmap(b, null, box(left, top, side, side), paint);
         }
 
+        private final android.util.LruCache<Bitmap,Bitmap> logoCache = new android.util.LruCache<>(12);
+
+        @Override public void sourceLogo(String pkg, float x, float y, float size) {
+            Bitmap logo = prepared(pkg, 0);
+            if (logo == null) return;
+            Bitmap stamp = logoCache.get(logo);
+            if (stamp == null) {
+                stamp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
+                Canvas target = canvas;
+                canvas = new Canvas(stamp);
+                canvas.scale(2, 2);
+                liso(logo, 8, 8, 32, Color.WHITE, true);
+                canvas = target;
+                logoCache.put(logo, stamp);
+            }
+            fill(Color.WHITE);
+            paint.setFilterBitmap(true);
+            float pad = size / 4;
+            canvas.drawBitmap(stamp, null, box(x-pad, y-pad, size+2*pad, size+2*pad), paint);
+        }
+
         @Override public void plainIcon(String pkg, float x, float y, float size, int color) {
             lastIcon = pkg;
             lastKey = iconKey(pkg, 0);
@@ -2372,6 +2881,7 @@ public class MainActivity extends Activity {
             Bitmap b = prepared(pkg, px);
             if (b == null) { placeholder(pkg,x,y,size,color); return; }
             if (original) {
+                fill(Color.WHITE);
                 // El icono real, recortado en círculo.
                 paint.setFilterBitmap(true);
                 Path mask = new Path();
@@ -2387,6 +2897,10 @@ public class MainActivity extends Activity {
 
         /** Figura lisa de un solo color, centrada y sin recortar. */
         private void liso(Bitmap b, float x, float y, float size, int color) {
+            liso(b, x, y, size, color, false);
+        }
+
+        private void liso(Bitmap b, float x, float y, float size, int color, boolean shadow) {
             // Figuras anchas y cuadradas pesan parecido dentro del círculo.
             float side = size * 0.68f;
             float k = (float) Math.min(Math.min(side * 1.2f / b.getWidth(), side / b.getHeight()),
@@ -2396,7 +2910,9 @@ public class MainActivity extends Activity {
             fill(0xFFFFFFFF);
             paint.setFilterBitmap(true);
             paint.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+            if (shadow) paint.setShadowLayer(3.5f, 0, 1, 0xEE000000);
             canvas.drawBitmap(b, null, box(left, top, w, h), paint);
+            if (shadow) paint.clearShadowLayer();
             paint.setColorFilter(null);
         }
 

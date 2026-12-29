@@ -41,17 +41,19 @@ El script de prueba exige el modelo Thomson 240G. Instala el APK firmado, compru
 
 ## Mando
 
-- Izquierda y derecha cambian el foco. Desde favoritos, pulsa Arriba hasta llegar al encabezado y elige el engranaje a la derecha para abrir el panel rápido de Google TV. Si el sistema bloquea el despliegue, se abren los ajustes completos, también disponibles en Opciones. Desde ese botón, Izquierda lleva a Opciones y después al selector de tema (pantalla para sistema, sol para claro y luna para oscuro). Cada pulsación de OK cambia al siguiente tema y solo se muestra el icono activo. Desde favoritos, Abajo recorre Continuar viendo, Para ti y las entradas disponibles. Inicio se desplaza para mantener visible la fila enfocada.
-- Pulsa OK para abrir. Mantén OK en un favorito para abrir el menú y elige Mover favorito o Quitar de favoritos. Al moverlo, pulsa OK o Atrás para guardar. En el selector del encabezado, Izquierda y Derecha cambian entre **Inicio** y **Aplicaciones** sin pulsar OK. Usa el botón **+** al final de la fila o **Opciones → Apps favoritas** para elegir hasta ocho favoritos.
+- Izquierda y derecha cambian el foco. Desde favoritos, pulsa Arriba hasta llegar al encabezado y elige el engranaje a la derecha para abrir el panel rápido de Google TV. Si el sistema bloquea el despliegue, se abren los ajustes completos, desde ese mismo botón. Desde ese botón, Izquierda lleva a Opciones y después al selector de tema (pantalla para sistema, sol para claro y luna para oscuro). Cada pulsación de OK cambia al siguiente tema y solo se muestra el icono activo. Desde favoritos, Abajo recorre Continuar viendo, Para ti y las entradas disponibles. Inicio se desplaza para mantener visible la fila enfocada.
+- Pulsa OK para abrir. Mantén OK en un favorito para abrir el menú y elige Mover favorito o Quitar de favoritos. Al moverlo, pulsa OK o Atrás para guardar. En el selector del encabezado, Izquierda y Derecha cambian entre **Inicio**, **Aplicaciones** y **Tiempo** sin pulsar OK. Desde Inicio, Izquierda salta al engranaje y Derecha desde el engranaje vuelve a Inicio. INFO abre la previsión. Usa el botón **+** al final de la fila o **Opciones → Apps favoritas** para elegir hasta ocho favoritos.
 - Continuar viendo reúne los títulos empezados que comparten las apps. Al enfocar una portada, el encabezado muestra los minutos restantes y el progreso si están disponibles. Mantén OK sobre una tarjeta para ocultarla y recupérala desde **Opciones → Títulos ocultos**.
 - Mantén OK en una entrada HDMI para darle nombre. Se muestran hasta cuatro entradas físicas detectadas.
 - Biblioteca muestra hasta 28 apps por página en una cuadrícula de 7 x 4. Avanza con las flechas. Mantén OK para fijar, quitar, ocultar solo en NothingTV o consultar información. Atrás vuelve. El botón Y de un gamepad abre directamente la biblioteca.
-- Menú u Opciones permite elegir iconos lisos, de puntos u originales, todos circulares, cambiar nombre y ciudad, recuperar las apps ocultas o ir a Ajustes de Android. Una ciudad vacía desactiva el clima. Al configurarla se consulta Open-Meteo por HTTPS. La hora sigue el formato del sistema.
+- Menú u Opciones permite elegir iconos lisos, de puntos u originales, todos circulares, cambiar la ciudad, recuperar las apps ocultas y elegir el reloj y el fondo dinámico. Una ciudad vacía desactiva el clima. Al configurarla se consulta Open-Meteo por HTTPS. La hora sigue el formato del sistema.
 - Opciones → Sistema → Actualizaciones consulta la última versión de GitHub Releases. Descarga `NothingTV.apk` y abre el instalador de Android; la primera vez puede pedir permiso para instalar apps desconocidas.
-- Con una sesión de Spotify visible, los controles de reproducción aparecen abajo a la derecha. Se puede seguir entrando desde Opciones. El acceso a notificaciones, el administrador para el temporizador aproximado y el salvapantallas son opcionales y no se activan al instalar.
+- Al detectar una sesión multimedia, los controles aparecen en el espacio del reloj. El acceso a notificaciones, el administrador para el temporizador aproximado y el salvapantallas son opcionales y no se activan al instalar.
 - Atrás desde el inicio sale de NothingTV.
 
 ## Desarrollo
+
+Consulta la [auditoría de rendimiento y navegación](AUDITORIA.md) para ver las mediciones, sus límites y las pruebas en la TV.
 
 Se necesita JDK 21, zip, OpenSSL, rsvg-convert (librsvg2-bin en Ubuntu), plataforma Android 35 y Build Tools 35.0.0. El SDK se busca en ~/android-sdk o en PUNTO_SDK. No hace falta Gradle.
 

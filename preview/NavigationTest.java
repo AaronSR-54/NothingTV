@@ -32,6 +32,23 @@ public class NavigationTest {
                 }
             }
             assert reached.stream().map(n -> n/10).distinct().count() == count;
+            s.row = s.col = 0;
+            Navigation.move(s, -1, 0);
+            assert s.col == Ui.columns(s, 0)-1;
+            Navigation.move(s, 1, 0);
+            assert s.col == 0;
+            s.library = true;
+            s.libraryTab = 1;
+            Navigation.move(s, 1, 0);
+            assert s.headerColumn() == 2;
+            s.library = false;
+            s.forecastPage = true;
+            Navigation.move(s, -1, 0);
+            assert s.headerColumn() == 1;
+            s.libraryTab = Ui.columns(s, 0)-1;
+            Navigation.move(s, 1, 0);
+            assert s.headerColumn() == 0;
+            s.forecastPage = false;
             s.row = 1; s.col = s.lastApp = apps;
             boolean controls = Ui.columns(s, 3) > 0;
             Navigation.move(s, 0, -1);
