@@ -549,7 +549,12 @@ public class MainActivity extends Activity {
     }
 
     private void favoriteMenu(String pkg) {
-        contextMenu(names.get(pkg), new String[]{"Mover favorito", "Quitar de favoritos"}, i -> {
+        contextMenu(names.get(pkg), new String[]{"Mover favorito", "Quitar de favoritos", "Información"}, i -> {
+                    if (i == 2) {
+                        start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.parse("package:" + pkg)));
+                        return;
+                    }
                     if (i == 0) moveFavorite(pkg);
                     else {
                         List<String> next = new ArrayList<>(state.apps);
